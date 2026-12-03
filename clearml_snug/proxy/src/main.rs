@@ -1004,15 +1004,15 @@ fn relay_h1(
             Some(p) => H1Scan::new(p),
             None => H1Scan::new_capture(),
         };
-        let mut bytes_rx: u64 = 0;
         // First, the head + any body bytes that arrived with it.
-        let (resp_head, resp_leftover) = match read_http_head(&mut upstream) {
-            Ok(Some(v)) => v,
-            _ => {
-                // no response; break the connection
-                break;
-            }
-        };
+        let (resp_head, resp_leftover, mut bytes_rx) =
+            match read_final_response_head(&mut upstream, &mut server) {
+                Ok(Some(v)) => v,
+                _ => {
+                    // no response; break the connection
+                    break;
+                }
+            };
         scan.feed(&resp_head);
         server.write_all(&resp_head)?;
         bytes_rx += resp_head.len() as u64;
@@ -1022,18 +1022,21 @@ fn relay_h1(
             bytes_rx += resp_leftover.len() as u64;
         }
         let resp_head_str = String::from_utf8_lossy(&resp_head);
-        let resp_cl = header_content_length(&resp_head_str);
-        let resp_chunked = header_is_chunked(&resp_head_str);
+        let framing = response_body_framing(
+            req_method.as_deref(),
+            scan.status(),
+            header_content_length(&resp_head_str),
+            header_is_chunked(&resp_head_str),
+        );
         let mut body_seen = resp_leftover.len();
 
         // Stream the rest of the response.
         loop {
-            let complete = if let Some(cl) = resp_cl {
-                body_seen >= cl
-            } else if resp_chunked {
-                scan.is_complete()
-            } else {
-                false // read until EOF
+            let complete = match framing {
+                RespBody::None => true,
+                RespBody::Length(cl) => body_seen >= cl,
+                RespBody::Chunked => scan.is_complete(),
+                RespBody::UntilClose => false,
             };
             if complete {
                 break;
@@ -1067,7 +1070,7 @@ fn relay_h1(
         // EOF is the only end-of-body marker. A chunked / SSE response is fully
         // framed and safe to keep alive — forcing a close after every streamed
         // completion would churn reconnects.
-        let close_delimited = resp_cl.is_none() && !resp_chunked;
+        let close_delimited = framing == RespBody::UntilClose;
         if header_says_close(&req_head_str) || header_says_close(&resp_head_str) || close_delimited {
             break;
         }
@@ -2211,17 +2214,16 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Read an HTTP/1 head (up to and including CRLFCRLF). Returns the head plus any
 /// body bytes that arrived in the same read. `None` on a clean EOF with no data.
 fn read_http_head<R: Read>(r: &mut R) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    read_http_head_from(r, Vec::new())
+}
+
+/// Like `read_http_head`, starting from bytes already read off `r`.
+fn read_http_head_from<R: Read>(
+    r: &mut R,
+    mut buf: Vec<u8>,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
     let mut tmp = [0u8; 8192];
     loop {
-        let n = r.read(&mut tmp)?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some((buf, Vec::new())));
-        }
-        buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             let head = buf[..pos + 4].to_vec();
             let leftover = buf[pos + 4..].to_vec();
@@ -2230,6 +2232,39 @@ fn read_http_head<R: Read>(r: &mut R) -> std::io::Result<Option<(Vec<u8>, Vec<u8
         if buf.len() > 256 * 1024 {
             return Ok(Some((buf, Vec::new())));
         }
+        let n = r.read(&mut tmp)?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some((buf, Vec::new())));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Read the final response head from `upstream`, relaying any interim 1xx heads
+/// (100 Continue, 103 Early Hints) to `client` on the way. Returns the final
+/// head, the body bytes that arrived with it, and how many interim bytes were
+/// relayed.
+fn read_final_response_head<R: Read, W: Write>(
+    upstream: &mut R,
+    client: &mut W,
+) -> std::io::Result<Option<(Vec<u8>, Vec<u8>, u64)>> {
+    let mut relayed = 0u64;
+    let mut pending = Vec::new();
+    loop {
+        let (head, leftover) = match read_http_head_from(upstream, pending)? {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        if !is_interim(parser::parse_response_head(&head).map(|h| h.status)) {
+            return Ok(Some((head, leftover, relayed)));
+        }
+        client.write_all(&head)?;
+        client.flush()?;
+        relayed += head.len() as u64;
+        pending = leftover;
     }
 }
 
@@ -2261,6 +2296,38 @@ fn header_says_close(head: &str) -> bool {
     header_value(head, "connection")
         .map(|v| v.eq_ignore_ascii_case("close"))
         .unwrap_or(false)
+}
+
+/// How an HTTP/1.1 response body is delimited.
+#[derive(Debug, PartialEq)]
+enum RespBody {
+    None,
+    Length(usize),
+    Chunked,
+    UntilClose,
+}
+
+fn is_interim(status: Option<u16>) -> bool {
+    matches!(status, Some(100) | Some(102..=199))
+}
+
+/// RFC 9112 sec 6.3: a response to HEAD, a 1xx, a 204 or a 304 ends after its
+/// head whatever Content-Length / Transfer-Encoding say. 101 is excluded: the
+/// connection stops being HTTP, so it stays close-delimited.
+fn response_body_framing(
+    req_method: Option<&str>,
+    status: Option<u16>,
+    content_length: Option<usize>,
+    chunked: bool,
+) -> RespBody {
+    let bodiless =
+        req_method == Some("HEAD") || is_interim(status) || matches!(status, Some(204) | Some(304));
+    match (bodiless, content_length, chunked) {
+        (true, _, _) => RespBody::None,
+        (false, Some(cl), _) => RespBody::Length(cl),
+        (false, None, true) => RespBody::Chunked,
+        (false, None, false) => RespBody::UntilClose,
+    }
 }
 
 /// Append `chunk` to a capped usage-scan buffer (retains at most `REQ_BODY_CAP`
@@ -3381,6 +3448,140 @@ mod tests {
         feed_bytewise(&mut scan, &resp);
         assert!(scan.is_complete(), "terminal chunk detected in capture mode");
         assert_eq!(scan.status(), Some(200));
+    }
+
+    // --- HTTP/1.1 response body framing (RFC 9112 sec 6.3) ------------------
+
+    #[test]
+    fn framing_304_with_content_length_has_no_body() {
+        assert_eq!(
+            response_body_framing(Some("GET"), Some(304), Some(1234), false),
+            RespBody::None
+        );
+    }
+
+    #[test]
+    fn framing_204_has_no_body() {
+        assert_eq!(response_body_framing(Some("GET"), Some(204), None, false), RespBody::None);
+    }
+
+    #[test]
+    fn framing_204_ignores_transfer_encoding() {
+        assert_eq!(response_body_framing(Some("GET"), Some(204), None, true), RespBody::None);
+    }
+
+    #[test]
+    fn framing_interim_1xx_has_no_body() {
+        for status in [100, 102, 103] {
+            assert_eq!(
+                response_body_framing(Some("GET"), Some(status), None, false),
+                RespBody::None,
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn framing_101_switching_protocols_stays_close_delimited() {
+        assert_eq!(
+            response_body_framing(Some("GET"), Some(101), None, false),
+            RespBody::UntilClose
+        );
+    }
+
+    #[test]
+    fn framing_head_response_has_no_body_despite_content_length() {
+        assert_eq!(
+            response_body_framing(Some("HEAD"), Some(200), Some(2), false),
+            RespBody::None
+        );
+        assert_eq!(
+            response_body_framing(Some("HEAD"), Some(200), None, true),
+            RespBody::None
+        );
+    }
+
+    #[test]
+    fn framing_200_with_content_length_reads_that_many_bytes() {
+        assert_eq!(
+            response_body_framing(Some("GET"), Some(200), Some(2), false),
+            RespBody::Length(2)
+        );
+        assert_eq!(
+            response_body_framing(Some("POST"), Some(200), Some(0), false),
+            RespBody::Length(0)
+        );
+    }
+
+    #[test]
+    fn framing_chunked_200_reads_to_the_terminal_chunk() {
+        assert_eq!(
+            response_body_framing(Some("GET"), Some(200), None, true),
+            RespBody::Chunked
+        );
+    }
+
+    #[test]
+    fn framing_200_without_length_or_chunking_reads_until_close() {
+        assert_eq!(
+            response_body_framing(Some("GET"), Some(200), None, false),
+            RespBody::UntilClose
+        );
+        assert_eq!(response_body_framing(None, None, None, false), RespBody::UntilClose);
+    }
+
+    #[test]
+    fn final_head_relays_interim_1xx_to_the_client_first() {
+        let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        let fin = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let mut upstream = (&interim[..]).chain(&fin[..]);
+        let mut client = Vec::new();
+        let (head, leftover, relayed) =
+            read_final_response_head(&mut upstream, &mut client).unwrap().unwrap();
+        assert_eq!(client, interim, "interim head forwarded verbatim");
+        assert_eq!(relayed, interim.len() as u64);
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
+        assert_eq!(leftover, b"ok");
+    }
+
+    #[test]
+    fn final_head_keeps_final_bytes_that_arrived_with_the_interim_head() {
+        let both = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n";
+        let mut client = Vec::new();
+        let (head, leftover, relayed) =
+            read_final_response_head(&mut &both[..], &mut client).unwrap().unwrap();
+        assert_eq!(client, b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert_eq!(relayed, client.len() as u64);
+        assert_eq!(head, b"HTTP/1.1 204 No Content\r\n\r\n");
+        assert!(leftover.is_empty());
+    }
+
+    #[test]
+    fn final_head_passes_a_plain_response_through_untouched() {
+        let resp = b"HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n";
+        let mut client = Vec::new();
+        let (head, leftover, relayed) =
+            read_final_response_head(&mut &resp[..], &mut client).unwrap().unwrap();
+        assert_eq!(head, resp);
+        assert!(leftover.is_empty() && client.is_empty());
+        assert_eq!(relayed, 0);
+    }
+
+    #[test]
+    fn final_head_treats_101_as_final() {
+        let resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x00";
+        let mut client = Vec::new();
+        let (head, leftover, _) =
+            read_final_response_head(&mut &resp[..], &mut client).unwrap().unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        assert_eq!(leftover, b"\x81\x00");
+        assert!(client.is_empty(), "101 is not relayed as an interim head");
+    }
+
+    #[test]
+    fn final_head_is_none_when_upstream_closes_first() {
+        let mut client = Vec::new();
+        assert!(read_final_response_head(&mut &b""[..], &mut client).unwrap().is_none());
     }
 
     // --- relay_h2 full-duplex streaming (no deadlock) -----------------------
