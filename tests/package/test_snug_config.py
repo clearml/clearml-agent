@@ -95,6 +95,8 @@ def test_snug_block_has_no_unknown_keys(agent_conf):
     expected_keys = {
         "enabled",
         "app_mode",                 # app-mode profile selector (opt-in)
+        "wrap_bins",                # generic "cli" app-mode: binaries to wrap
+        "wrap_kind",                # generic "cli" app-mode: CA-trust recipe
         "call_history",
         "call_history_buffer",
         "call_history_cap_bytes",

@@ -1,8 +1,18 @@
 import pytest
 
+from clearml_agent.definitions import ENV_AGENT_GIT_HOST, ENV_AGENT_GIT_PASS, ENV_AGENT_GIT_USER
+from clearml_agent.external.pyhocon import ConfigFactory
 from clearml_agent.helper.repo import Git
 
 NO_CHANGE = object()
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_git_credentials(monkeypatch):
+    # add_auth lets these env vars override agent.git_user / git_pass / git_host
+    for env in (ENV_AGENT_GIT_USER, ENV_AGENT_GIT_PASS, ENV_AGENT_GIT_HOST):
+        for name in env.vars:
+            monkeypatch.delenv(name, raising=False)
 
 
 def param(url, expected, user=False, password=False):
@@ -32,7 +42,10 @@ def param(url, expected, user=False, password=False):
         param("https://bitbucket.org/company/repo", NO_CHANGE, user=True),
         param("https://bitbucket.org/company/repo", NO_CHANGE, password=True),
         param(
-            "https://bitbucket.org/company/repo", NO_CHANGE, user=True, password=True
+            "https://bitbucket.org/company/repo",
+            "https://USER:PASSWORD@bitbucket.org/company/repo",
+            user=True,
+            password=True,
         ),
         param("https://user@bitbucket.org/company/repo", NO_CHANGE),
         param("https://user@bitbucket.org/company/repo", NO_CHANGE, user=True),
@@ -81,7 +94,8 @@ def param(url, expected, user=False, password=False):
 
 
 def test(url, user, password, expected):
-    config = {"agent": {"git_user": user, "git_pass": password}}
+    # add_auth reads dotted keys (config.get("agent.git_user")), which a plain dict can't resolve
+    config = ConfigFactory.from_dict({"agent": {"git_user": user, "git_pass": password}})
     result = Git.add_auth(config, url)
-    expected = result if expected is NO_CHANGE else expected
+    expected = url if expected is NO_CHANGE else expected
     assert result == expected

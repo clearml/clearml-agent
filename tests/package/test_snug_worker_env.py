@@ -771,6 +771,8 @@ def test_snug_deferred_env_keys_only_contains_real_keys(monkeypatch):
     # Some deferred keys are only CONDITIONALLY emitted by _get_job_os_envs, so
     # exclude them from the symmetry check:
     #  * CLEARML_SNUG_CRED_FD — set in execute_task (when the cred fd is created).
+    #  * CLEARML_SNUG_CRED — the base64 twin of CLEARML_SNUG_CRED_FD, set in
+    #    execute_task only for app-launcher tasks (see _APP_LAUNCHER_ENTRY_POINT).
     #  * CLEARML_SNUG_WHITELIST_ADDITIONS — set only when the task predefined a
     #    "_snug_whitelist" User Property (none in this stub session).
     #  * CLEARML_SNUG_DEBUG_LOG — set only when agent.snug.debug_log is truthy
@@ -780,6 +782,7 @@ def test_snug_deferred_env_keys_only_contains_real_keys(monkeypatch):
     #    emitted separately below.
     deferred = worker_mod._SNUG_DEFERRED_OS_ENVIRON_KEYS - {
         "CLEARML_SNUG_CRED_FD",
+        "CLEARML_SNUG_CRED",
         "CLEARML_SNUG_WHITELIST_ADDITIONS",
         "CLEARML_SNUG_DEBUG_LOG",
         "LD_PRELOAD",
