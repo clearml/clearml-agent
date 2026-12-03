@@ -2,8 +2,9 @@
 Test docker args processing
 """
 import logging
+import time
 
-from clearml_agent.helper.docker_args import DockerArgsSanitizer, sanitize_secret_assignments
+from clearml_agent.helper.docker_args import DockerArgsSanitizer, sanitize_secrets_in_text
 
 
 logging.getLogger("urllib3").setLevel(logging.CRITICAL)
@@ -318,8 +319,73 @@ def test_sanitize_docker_command_hides_secret_looking_env_vars():
     ]
 
 
-def test_sanitize_secret_assignments():
+def test_sanitize_secrets_in_text():
     conf = 'agent.extra_docker_arguments: ["-e", "NGC_API_KEY=nvapi-x", "-e", "MODE=1"]\nexport DB_PASSWORD=p ; ls'
-    assert sanitize_secret_assignments(conf) == (
+    assert sanitize_secrets_in_text(conf) == (
         'agent.extra_docker_arguments: ["-e", "NGC_API_KEY=********", "-e", "MODE=1"]\nexport DB_PASSWORD=******** ; ls'
     )
+
+
+
+def test_sanitize_secrets_in_text_registry_logins_and_flags():
+    script = "\n".join([
+        "docker login nvcr.io -u '$oauthtoken' -p nvapi-ngc",
+        "docker login -u me -p=dckr_pat_a",
+        "echo dckr_pat_b | docker login -u me --password-stdin",
+        "printf '%s' \"nvapi-c\" | podman login nvcr.io -u x --password-stdin",
+        "helm registry login r.io --username u --password 'p w'",
+        "docker login --password='p w' r.io; export NGC_API_KEY='nvapi-q' HF_TOKEN=$(cat /run/t)",
+        "huggingface-cli login --token hf_d && ngc config set --api-key nvapi-e",
+        "docker login -u me --password-stdin <<< \"$PW\"; gh auth login --with-token <<< ghp_f",
+        "git clone https://x-access-token:ghp_g@github.com/o/r.git",
+        "curl -H 'Authorization: Bearer tok_h' -H \"PRIVATE-TOKEN: glpat-i\" -u admin:pw_j https://r.io",
+        "docker login -u me --password \\\n  pw_k r.io && docker login -u me \\\n  -p pw_l r.io",
+        "redis-cli -u redis://:pw_m@cache:6379 ping; tool --password --verbose",
+    ])
+    assert sanitize_secrets_in_text(script) == "\n".join([
+        "docker login nvcr.io -u '$oauthtoken' -p ********",
+        "docker login -u me -p=********",
+        "echo ******** | docker login -u me --password-stdin",
+        "printf ******** | podman login nvcr.io -u x --password-stdin",
+        "helm registry login r.io --username u --password ********",
+        "docker login --password=******** r.io; export NGC_API_KEY=******** HF_TOKEN=********",
+        "huggingface-cli login --token ******** && ngc config set --api-key ********",
+        "docker login -u me --password-stdin <<< ********; gh auth login --with-token <<< ********",
+        "git clone https://x-access-token:********@github.com/o/r.git",
+        "curl -H 'Authorization: Bearer ********' -H \"PRIVATE-TOKEN: ********\" -u admin:******** https://r.io",
+        "docker login -u me --password \\\n  ******** r.io && docker login -u me \\\n  -p ******** r.io",
+        "redis-cli -u redis://:********@cache:6379 ping; tool --password --verbose",
+    ])
+
+
+def test_sanitize_secrets_in_text_leaves_non_secrets():
+    script = "\n".join([
+        "docker run -p 8080:80 --name login -d img",
+        "ssh user@login.cluster -p 2222",
+        "echo start; cat /run/pw | docker login -u me --password-stdin r.io",
+        "git clone git@github.com:o/r.git && pip install -r requirements.txt",
+    ])
+    assert sanitize_secrets_in_text(script) == script
+
+
+def test_sanitize_secrets_in_text_is_linear_on_long_input():
+    start = time.time()
+    sanitize_secrets_in_text("login " + "a " * 50000 + "--password-stdin " + "echo x" * 20000)
+    assert time.time() - start < 2
+
+
+def test_sanitize_docker_command_scrubs_embedded_setup_script():
+    class Session:
+        class config:
+            @staticmethod
+            def get(key, default=None):
+                return default if key != "agent.hide_docker_command_env_vars.enabled" else True
+
+    cmd = [
+        "docker", "run", "-e", "CLEARML_PRE_CUSTOM_CMD=huggingface-cli login --token hf_x", "img", "bash", "-c",
+        "echo dckr_pat_y | docker login -u me --password-stdin ; docker login -u '$oauthtoken' -p nvapi-z nvcr.io",
+    ]
+    assert DockerArgsSanitizer.sanitize_docker_command(Session, cmd) == [
+        "docker", "run", "-e", "CLEARML_PRE_CUSTOM_CMD=huggingface-cli login --token ********", "img", "bash", "-c",
+        "echo ******** | docker login -u me --password-stdin ; docker login -u '$oauthtoken' -p ******** nvcr.io",
+    ]

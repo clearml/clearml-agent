@@ -20,7 +20,7 @@ from clearml_agent.definitions import ENVIRONMENT_CONFIG, ENV_TASK_EXECUTE_AS_US
 from clearml_agent.errors import APIError
 from clearml_agent.helper.base import HOCONEncoder
 from clearml_agent.helper.process import Argv
-from clearml_agent.helper.docker_args import DockerArgsSanitizer, sanitize_urls, sanitize_secret_assignments
+from clearml_agent.helper.docker_args import DockerArgsSanitizer, sanitize_urls, sanitize_secrets_in_text
 from .version import __version__
 
 POETRY = "poetry"
@@ -244,10 +244,16 @@ class Session(_Session):
 
     def print_configuration(self):
         def load_config(key, default):
-            return [re.compile(x) for x in self.config.get(f"agent.sanitize_config_printout.{key}", default=default)]
+            return [
+                re.compile(x, re.IGNORECASE)
+                for x in self.config.get(f"agent.sanitize_config_printout.{key}", default=default)
+            ]
 
         dont_hide_secret_keys = load_config("dont_hide_secrets", ("^enable_git_ask_pass$",))
-        hide_secret_keys = load_config("hide_secrets", ("secret", "pass", "token", "account_key", "contents"))
+        hide_secret_keys = load_config("hide_secrets", (
+            "^sanitize_config_printout$", "secret", "pass", "token", "account_key", "access_key", "^key$", "contents",
+            "^auto_scaler$",
+        ))
         hide_secret_section_keys = load_config("hide_secrets_recursive", ("^environment$",))
         docker_cmd_keys = load_config("docker_commands", ("^extra_docker_arguments$",))
         urls_keys = load_config("urls", ("^extra_index_url$",))
@@ -277,13 +283,13 @@ class Session(_Session):
                     if any(r.match(k) for r in docker_cmd_keys):
                         dictionary[k] = DockerArgsSanitizer.sanitize_docker_command(self, dictionary[k])
                     dictionary[k] = [
-                        sanitize_secret_assignments(item) if isinstance(item, str) else item for item in dictionary[k]
+                        sanitize_secrets_in_text(item) if isinstance(item, str) else item for item in dictionary[k]
                     ]
                     for item in dictionary[k]:
                         if isinstance(item, dict):
                             recursive_remove_secrets(item)
                 elif isinstance(dictionary.get(k, None), str):
-                    dictionary[k] = sanitize_secret_assignments(dictionary[k])
+                    dictionary[k] = sanitize_secrets_in_text(dictionary[k])
 
         config = deepcopy(self.config.to_dict())
         # remove the env variable, it's not important

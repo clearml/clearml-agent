@@ -23,17 +23,54 @@ if TYPE_CHECKING:
 
 # Env var names that look like credentials (e.g. ANTHROPIC_API_KEY, HF_TOKEN, DB_PASSWORD). Vault `environment`
 # sections and extra_docker_arguments carry arbitrary user secrets whose names are not known in advance.
-_SECRET_NAME = r"[A-Za-z0-9_]*(?:key|secret|token|pass|credential)[A-Za-z0-9_]*"
+_SECRET_WORD = r"(?:key|secret|token|pass|credential)"
+_SECRET_NAME = r"[A-Za-z0-9_]*{}[A-Za-z0-9_]*".format(_SECRET_WORD)
 _SECRET_ENV_NAME_RE = re.compile(r"(?i)^{}$".format(_SECRET_NAME))
-_SECRET_ASSIGNMENT_RE = re.compile(r"(?i)\b({})(\\?=)[^\s\"',;\]]+".format(_SECRET_NAME))
+# One shell word: quoted, a $(...) substitution, or a bare run up to a separator.
+_SHELL_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|\$\([^)\n]*\)|[^\s\"',;\]|&<>]+)"
+# Spaces between a flag and its value, including a `\` line continuation
+_SHELL_SPACE = r"(?:[ \t]|\\\n)+"
+_SECRET_ASSIGNMENT_RE = re.compile(r"(?i)\b({})(\\?=){}".format(_SECRET_NAME, _SHELL_VALUE))
+# `--password X`, `--token=X`, `--api-key X`. `--password-stdin` takes no value. Flags that only look like
+# credentials (`--keyserver`) are masked too: in a printout a false positive costs less than a leak.
+_SECRET_FLAG_RE = re.compile(r"(?i)((?<!\S)--[A-Za-z0-9_-]*{}[A-Za-z0-9_-]*(?<!-stdin)(?:{}|=))(?!-){}".format(
+    _SECRET_WORD, _SHELL_SPACE, _SHELL_VALUE
+))
+# `docker login -u user -p X` (podman, helm registry, oras...); outside a login command `-p` is usually a port.
+_LOGIN_SHORT_PASSWORD_RE = re.compile(r"((?<!\S)login(?!\S)(?:[^\n;|&]|\\\n)*?\s-p(?:{}|=)?){}".format(
+    _SHELL_SPACE, _SHELL_VALUE
+))
+# `curl -u user:password`
+_USER_PASSWORD_RE = re.compile(r"((?<!\S)(?:-u|--user){}[^\s:'\"]+:)(?!//)[^\s'\"]+".format(_SHELL_SPACE))
+# `echo X | docker login --password-stdin`: the password is whatever is echoed into the pipe.
+_PASSWORD_STDIN_RE = re.compile(r"(\b(?:echo|printf)\b)[^|\n;&]*(\|[^\n;&]*--password-stdin)")
+# `... --password-stdin <<< X`, `gh auth login --with-token <<< X`
+_HERE_STRING_RE = re.compile(r"(<<<\s*){}".format(_SHELL_VALUE))
+# `https://user:password@host`, `redis://:password@host` anywhere in the text (git clone, pip --index-url)
+_URL_PASSWORD_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@'\"]*:)[^\s/@'\"]+@")
+# `Authorization: Bearer X`, `PRIVATE-TOKEN: X`, `X-Api-Key: X` headers
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)(\b(?:authorization|[A-Za-z0-9-]*{}[A-Za-z0-9-]*):[ \t]+(?:(?:bearer|basic|token)[ \t]+)?)[^\s'\"]+".format(
+        _SECRET_WORD
+    )
+)
 
 
-def sanitize_secret_assignments(s: str) -> str:
+def sanitize_secrets_in_text(s: str) -> str:
     """
-    Replaces the value of every NAME=VALUE assignment whose NAME looks like a credential with asterisks,
-    for free text (bash scripts, embedded clearml.conf snippets) where the env var names are not known.
+    Masks credentials in free text (bash scripts, embedded clearml.conf snippets) where the names are not known:
+    NAME=VALUE assignments and command line flags whose name looks like a credential, login passwords passed with
+    -p, curl -u user:password, text piped into --password-stdin or passed as a here-string, passwords in URLs
+    and credential headers.
     """
-    return _SECRET_ASSIGNMENT_RE.sub("\\1\\2********", s)
+    s = _URL_PASSWORD_RE.sub("\\1********@", s)
+    s = _SECRET_HEADER_RE.sub("\\1********", s)
+    s = _USER_PASSWORD_RE.sub("\\1********", s)
+    s = _SECRET_ASSIGNMENT_RE.sub("\\1\\2********", s)
+    s = _SECRET_FLAG_RE.sub("\\1********", s)
+    s = _LOGIN_SHORT_PASSWORD_RE.sub("\\1********", s)
+    s = _HERE_STRING_RE.sub("\\1********", s)
+    return _PASSWORD_STDIN_RE.sub("\\1 ******** \\2", s)
 
 
 def sanitize_urls(s: str) -> Tuple[str, bool]:
@@ -117,7 +154,8 @@ class DockerArgsSanitizer:
             except (KeyError, TypeError):
                 pass
 
-        return result
+        # setup scripts (extra_docker_shell_script, docker_init_bash_script) are embedded in the command
+        return [sanitize_secrets_in_text(item) if isinstance(item, str) else item for item in result]
 
     @staticmethod
     def get_list_of_switches(docker_args: List[str]) -> List[str]:
