@@ -628,7 +628,9 @@ fn extract_usage(provider: Provider, v: &Value) -> Usage {
                 cache_read: u.get("cachedContentTokenCount").and_then(Value::as_u64),
                 cache_write: None,
             },
-            None => Usage::default(),
+            // The OpenAI-compatible endpoint (`/v1beta/openai/...`) on the same
+            // host replies in the Chat Completions shape.
+            None => extract_usage(Provider::OpenAi, v),
         },
         // Kiro's wire carries no token counts (see `RespMode::AwsEventStream`).
         Provider::Kiro => Usage::default(),
@@ -645,8 +647,10 @@ fn extract_usage(provider: Provider, v: &Value) -> Usage {
 ///     bodies, including the non-streaming Responses object) or `response.model`
 ///     on the streaming Responses API `response.completed`/`.incomplete` event,
 ///     which nests the served model under `response` (mirrors `response.usage`).
-///   * Gemini — top-level `modelVersion` (the resolved model id; Gemini doesn't
-///     use a `model` field in the response).
+///   * Gemini — top-level `modelVersion` (the resolved model id), else the
+///     top-level `model` when there is no `usageMetadata` (the OpenAI-compatible
+///     endpoint's reply; native `cachedContents` replies carry `model` next to
+///     `usageMetadata` and are not completions).
 /// `None` when the value carries no model (so the caller keeps looking / falls
 /// back to the request).
 fn extract_model(provider: Provider, v: &Value) -> Option<String> {
@@ -657,7 +661,12 @@ fn extract_model(provider: Provider, v: &Value) -> Option<String> {
         Provider::OpenAi => v
             .get("model")
             .or_else(|| v.get("response").and_then(|r| r.get("model"))),
-        Provider::Gemini => v.get("modelVersion"),
+        Provider::Gemini => v.get("modelVersion").or_else(|| {
+            v.get("usageMetadata")
+                .is_none()
+                .then(|| v.get("model"))
+                .flatten()
+        }),
         // Kiro never echoes the served model; the request's `modelId` stands in.
         Provider::Kiro => None,
     };
@@ -668,9 +677,12 @@ fn extract_model(provider: Provider, v: &Value) -> Option<String> {
 /// The model the request *asked for*, used as a fallback when the response
 /// didn't echo one (an error response, or an OpenAI stream without usage).
 /// Anthropic and OpenAI carry it as the top-level `"model"` string in the
-/// request body; Gemini puts it in the URL path
-/// (`/v1beta/models/{model}:generateContent`), never the body, so we read it
-/// from `path` there. `None` when it can't be determined.
+/// request body; native Gemini puts it in the URL path
+/// (`/v1beta/models/{model}:generateContent`), so we read it from `path` there,
+/// else from the body `model` when the path is on its OpenAI-compatible
+/// endpoint (`/v1beta/openai/...`). Without a path (HTTP/2) the body is not
+/// read: native `cachedContents` bodies carry a `model` too. `None` when it
+/// can't be determined.
 pub fn model_from_request(provider: Provider, body: &[u8], path: Option<&str>) -> Option<String> {
     match provider {
         Provider::Anthropic | Provider::OpenAi => {
@@ -678,7 +690,14 @@ pub fn model_from_request(provider: Provider, body: &[u8], path: Option<&str>) -
             let m = v.get("model").and_then(Value::as_str)?.trim();
             (!m.is_empty()).then(|| m.to_string())
         }
-        Provider::Gemini => model_from_gemini_path(path?),
+        Provider::Gemini => {
+            let path = path?;
+            model_from_gemini_path(path).or_else(|| {
+                path.contains("/openai/")
+                    .then(|| model_from_request(Provider::OpenAi, body, None))
+                    .flatten()
+            })
+        }
         Provider::Kiro => kiro::model_from_request(body),
     }
 }
@@ -1824,6 +1843,91 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\"
         // Gemini with no path, or a path with no `:method` segment.
         assert!(model_from_request(Provider::Gemini, b"{}", None).is_none());
         assert!(model_from_request(Provider::Gemini, b"{}", Some("/v1beta/models")).is_none());
+    }
+
+    // --- Gemini through its OpenAI-compatible endpoint ----------------
+    // Same host as native Gemini, but `/v1beta/openai/chat/completions` speaks
+    // the OpenAI Chat Completions wire: body `model`, reply `model` + `usage`.
+
+    #[test]
+    fn gemini_openai_compat_json_reply() {
+        let body = br#"{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"hi","role":"assistant"}}],"created":1765600000,"id":"abc","model":"gemini-2.5-flash","object":"chat.completion","usage":{"completion_tokens":7,"prompt_tokens":12,"total_tokens":19,"prompt_tokens_details":{"cached_tokens":5}}}"#;
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec();
+        resp.extend_from_slice(body);
+        let f = feed_all(&resp, Provider::Gemini).finalize();
+        assert_eq!(f.model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!((f.tokens_in, f.tokens_out), (Some(12), Some(7)));
+        assert_eq!(f.cache_read_tokens, Some(5));
+    }
+
+    #[test]
+    fn gemini_openai_compat_sse_stream() {
+        let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"role\":\"assistant\"},\"index\":0}],\"created\":1765600000,\"id\":\"abc\",\"model\":\"gemini-2.5-flash\",\"object\":\"chat.completion.chunk\"}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":\" there\",\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"index\":0}],\"created\":1765600000,\"id\":\"abc\",\"model\":\"gemini-2.5-flash\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":3,\"prompt_tokens\":9,\"total_tokens\":12}}\n\n\
+data: [DONE]\n\n";
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
+        resp.extend_from_slice(body);
+        let p = feed_all(&resp, Provider::Gemini);
+        assert_eq!(p.measured(), (Some(9), Some(3)));
+        assert_eq!(p.finalize().model.as_deref(), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn gemini_openai_compat_request_model_from_body() {
+        let body = br#"{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        assert_eq!(
+            model_from_request(
+                Provider::Gemini,
+                body,
+                Some("/v1beta/openai/chat/completions")
+            )
+            .as_deref(),
+            Some("gemini-2.5-flash")
+        );
+    }
+
+    #[test]
+    fn gemini_native_fields_win_over_openai_shape() {
+        // A native generate path names the model even if the body also has one.
+        assert_eq!(
+            model_from_request(
+                Provider::Gemini,
+                br#"{"model":"other"}"#,
+                Some("/v1beta/models/gemini-1.5-pro:generateContent")
+            )
+            .as_deref(),
+            Some("gemini-1.5-pro")
+        );
+        let body = br#"{"modelVersion":"gemini-1.5-pro-002","model":"other","usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":4},"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec();
+        resp.extend_from_slice(body);
+        let f = feed_all(&resp, Provider::Gemini).finalize();
+        assert_eq!(f.model.as_deref(), Some("gemini-1.5-pro-002"));
+        assert_eq!((f.tokens_in, f.tokens_out), (Some(11), Some(4)));
+    }
+
+    #[test]
+    fn gemini_cached_contents_resolves_no_model() {
+        // Native context caching is not a completion; its reply and request both
+        // carry `model`, which must not make it a billed request.
+        let body = br#"{"name":"cachedContents/abc123","model":"models/gemini-2.5-flash","createTime":"2026-12-13T09:00:00Z","expireTime":"2026-12-13T10:00:00Z","usageMetadata":{"totalTokenCount":40000}}"#;
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec();
+        resp.extend_from_slice(body);
+        let f = feed_all(&resp, Provider::Gemini).finalize();
+        assert_eq!(f.model, None);
+        let req = br#"{"model":"models/gemini-2.5-flash","contents":[{"role":"user","parts":[{"text":"long doc"}]}],"ttl":"3600s"}"#;
+        assert_eq!(
+            model_from_request(Provider::Gemini, req, Some("/v1beta/cachedContents")),
+            None
+        );
+    }
+
+    #[test]
+    fn gemini_request_body_not_read_without_path() {
+        // HTTP/2: no decoded path, so the body can't be told apart from a
+        // native `cachedContents` body.
+        let req = br#"{"model":"gemini-2.5-flash","messages":[]}"#;
+        assert_eq!(model_from_request(Provider::Gemini, req, None), None);
     }
 
     #[test]
