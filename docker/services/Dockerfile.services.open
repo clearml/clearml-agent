@@ -1,0 +1,28 @@
+# Open server agent-services image (clearml/clearml-agent-services).
+# Runs as root: the open docker-compose starts /usr/agent/entrypoint.sh and mounts
+# /root/.clearml. Dockerfile.services is the non-root enterprise image.
+# The base images are free Docker Hardened Images: pulling them needs a Docker login to dhi.io.
+FROM dhi.io/docker:29-debian13-cli AS docker-cli
+
+FROM dhi.io/python:3.11-debian13-dev
+
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+ENV PYTHONIOENCODING=UTF-8
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl git && \
+    rm -rf /var/lib/apt/lists/*
+
+# Docker CLI only: the agent drives the host's Docker through the mounted socket
+COPY --from=docker-cli /usr/bin/docker /usr/bin/docker
+
+RUN python3 -m pip install --no-cache-dir -U clearml clearml-agent awscli
+
+WORKDIR /usr/agent
+
+COPY entrypoint.sh /usr/agent/entrypoint.sh
+
+VOLUME /tmp
+
+ENTRYPOINT ["/usr/agent/entrypoint.sh"]
