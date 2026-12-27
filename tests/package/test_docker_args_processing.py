@@ -304,6 +304,8 @@ def test_merge_docker_args_empty_value_of_non_forbidden_switch_is_dropped():
 
 def test_sanitize_docker_command_hides_secret_looking_env_vars():
     class Session:
+        pre_vault_config = None
+
         class config:
             @staticmethod
             def get(key, default=None):
@@ -376,6 +378,8 @@ def test_sanitize_secrets_in_text_is_linear_on_long_input():
 
 def test_sanitize_docker_command_scrubs_embedded_setup_script():
     class Session:
+        pre_vault_config = None
+
         class config:
             @staticmethod
             def get(key, default=None):
@@ -389,3 +393,14 @@ def test_sanitize_docker_command_scrubs_embedded_setup_script():
         "docker", "run", "-e", "CLEARML_PRE_CUSTOM_CMD=huggingface-cli login --token ********", "img", "bash", "-c",
         "echo ******** | docker login -u me --password-stdin ; docker login -u '$oauthtoken' -p ******** nvcr.io",
     ]
+
+
+def test_author_names_are_not_secrets():
+    from clearml_agent.helper.docker_args import _SECRET_ENV_NAME_RE
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "AUTHORS"):
+        assert not _SECRET_ENV_NAME_RE.match(name), name
+    for name in ("AUTHORIZATION", "PROXY_AUTHORISATION", "OAUTH_CLIENT", "BASIC_AUTH", "AUTH_HEADER"):
+        assert _SECRET_ENV_NAME_RE.match(name), name
+    assert sanitize_secrets_in_text("GIT_AUTHOR_NAME=bot AUTHORIZATION=abc") == (
+        "GIT_AUTHOR_NAME=bot AUTHORIZATION=********"
+    )

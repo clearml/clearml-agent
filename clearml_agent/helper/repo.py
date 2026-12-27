@@ -11,8 +11,7 @@ from base64 import b64encode
 from os import environ
 from random import random
 from threading import Lock
-from typing import Text, Sequence, Mapping, Iterable, TypeVar, Callable, Tuple, Optional, Union, Set
-from urllib.parse import quote
+from typing import Text, Sequence, Mapping, Iterable, TypeVar, Callable, Tuple, Optional, Set
 
 from .._vendor import attr
 from .._vendor.furl import furl
@@ -30,6 +29,7 @@ from clearml_agent.definitions import (
     ENV_SSH_URL_REPLACEMENT_SCHEME,
 )
 from clearml_agent.helper.console import ensure_text, ensure_binary
+from clearml_agent.helper.docker_args import MASKED_CREDENTIAL, mask_credentials  # noqa: F401
 from clearml_agent.errors import CommandFailedError
 from clearml_agent.helper.base import (
     select_for_platform,
@@ -42,61 +42,6 @@ from clearml_agent.helper.hash import md5
 from clearml_agent.helper.os.locks import FileLock
 from clearml_agent.helper.process import DEVNULL, Argv, PathLike, COMMAND_SUCCESS, find_executable
 from clearml_agent.session import Session
-
-
-MASKED_CREDENTIAL = "********"
-
-# matches the "user:password@" or "user@" part of a URL such as "https://user:password@host/repo.git"
-# the user may be empty ("https://:token@host/repo.git"), and the password is everything up to the last "@"
-# before the path, so a password containing an unquoted "@" does not get partially printed
-_URL_CREDENTIALS_RE = re.compile(
-    r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^/@\s:'\"]*)(?::(?P<password>[^/\s'\"]*))?@"
-)
-
-# passwords that are not the secret, the access token is then passed as the user
-# (e.g. "https://token@host/repo.git", "https://token:x-oauth-basic@host/repo.git")
-_PLACEHOLDER_PASSWORDS = ("", "x-oauth-basic")
-
-# matches the credentials of an authorization header, e.g. http.extraheader="Authorization: Bearer token"
-_AUTHORIZATION_HEADER_RE = re.compile(r"(?P<prefix>\bAuthorization:\s*(?:Bearer|Basic)\s+)[^\s'\"]+", re.IGNORECASE)
-
-# a shorter secret is not masked as a literal: it is replaced as a plain substring, so it would also hide
-# unrelated output (a password of "1234" masks part of a commit id, "git" masks every git command).
-# A password in a URL or in an authorization header is masked regardless of its length
-MIN_LITERAL_SECRET_LENGTH = 8
-
-
-def _mask_url_credentials(match):
-    scheme, user, password = match.group("scheme", "user", "password")
-    if (password or "").lower() in _PLACEHOLDER_PASSWORDS and scheme.lower().endswith(("http://", "https://")):
-        # there is no real password, so the user might be an access token.
-        # This is only done for http(s), the user of other URLs is not a secret (e.g. "ssh://git@host/repo.git")
-        user = user and MASKED_CREDENTIAL
-    if password:
-        password = MASKED_CREDENTIAL
-    return "{}{}{}@".format(scheme, user, "" if password is None else ":" + password)
-
-
-def mask_credentials(output, secrets=()):
-    # type: (Optional[Union[str, bytes]], Iterable[str]) -> Optional[Union[str, bytes]]
-    """
-    Mask passwords embedded in URLs (any URL, not only a specific one) and in authorization headers,
-    as well as any literal secret of at least MIN_LITERAL_SECRET_LENGTH characters (and its URL-quoted form)
-    appearing in `output`. Returns the same type (str or bytes) as given.
-    The user of an http(s) URL without a password is masked as well, since it might be an access token.
-    """
-    if not output:
-        return output
-    is_bytes = isinstance(output, (bytes, bytearray))
-    text = output.decode("utf-8", errors="replace") if is_bytes else output
-    text = _URL_CREDENTIALS_RE.sub(_mask_url_credentials, text)
-    text = _AUTHORIZATION_HEADER_RE.sub(r"\g<prefix>{}".format(MASKED_CREDENTIAL), text)
-    for secret in secrets:
-        if not secret or len(secret) < MIN_LITERAL_SECRET_LENGTH:
-            continue
-        for variant in {secret, quote(secret, safe="")}:
-            text = text.replace(variant, MASKED_CREDENTIAL)
-    return text.encode("utf-8") if is_bytes else text
 
 
 class VcsFactory(object):
@@ -681,9 +626,6 @@ class VCS(object):
         cwd = cwd and str(cwd)
         kwargs = dict(
             dict(
-                # the credentials are masked here, see _mask_called_process_error(). Argv's censoring removes
-                # the password from the URL, and the user left on its own is then masked as a possible token
-                censor_password=False,
                 cwd=cwd,
                 stdin=DEVNULL,
                 stdout=DEVNULL,

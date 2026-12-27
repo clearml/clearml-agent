@@ -27,6 +27,7 @@ from .defs import (
     LOCAL_CONFIG_FILES,
     LOCAL_CONFIG_FILE_OVERRIDE_VAR,
     ENV_CONFIG_PATH_OVERRIDE_VAR,
+    CONFIG_FILE_ONLY_KEYS,
 )
 from .defs import is_config_file
 from .entry import Entry, NotSet
@@ -316,6 +317,14 @@ class Config(object):
                 result = ConfigTree.merge_configs(
                     result, ConfigFactory.parse_string("{}: {}".format(path, os.environ[key]))
                 )
+
+        # the settings only the configuration file sets (CONFIG_FILE_ONLY_KEYS) are not taken from here, also when given
+        # inside a section (CLEARML_AGENT__AGENT={...})
+        for key in CONFIG_FILE_ONLY_KEYS:
+            parent, _, name = key.rpartition(".")
+            section = result.get(parent, None)
+            if isinstance(section, ConfigTree):
+                section.pop(name, None)
 
         return result
 

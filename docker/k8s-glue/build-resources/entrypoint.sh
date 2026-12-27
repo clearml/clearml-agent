@@ -1,4 +1,4 @@
-#!/bin/bash -x
+#!/bin/bash
 
 export CLEARML_FILES_HOST=${CLEARML_FILES_HOST:-$TRAINS_FILES_HOST}
 
@@ -24,6 +24,8 @@ QUEUE=${K8S_GLUE_QUEUE:-k8s_glue}
 MAX_PODS=${K8S_GLUE_MAX_PODS:-2}
 EXTRA_ARGS=${K8S_GLUE_EXTRA_ARGS:-}
 
+# the file holds the API credentials (created with a shell builtin: not every glue image has touch)
+: >> ~/clearml.conf && chmod 600 ~/clearml.conf
 # shellcheck disable=SC2129
 echo "api.credentials.access_key: ${CLEARML_API_ACCESS_KEY}" >> ~/clearml.conf
 echo "api.credentials.secret_key: ${CLEARML_API_SECRET_KEY}" >> ~/clearml.conf

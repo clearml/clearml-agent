@@ -32,11 +32,14 @@ from clearml_agent.glue.utilities import get_path, get_bash_output
 from clearml_agent.glue.pending_pods_daemon import PendingPodsDaemon
 from clearml_agent.helper.base import safe_remove_file
 from clearml_agent.helper.dicts import merge_dicts
+from clearml_agent.helper.docker_args import DockerArgsSanitizer
 from clearml_agent.helper.hash import md5
 from clearml_agent.helper.process import get_bash_output, stringify_bash_output
 from clearml_agent.helper.resource_monitor import ResourceMonitor
 from clearml_agent.interface.base import ObjectID
 from clearml_agent.backend_api.session import Request
+from clearml_agent.backend_config.defs import CONFIG_FILE_ONLY_KEYS
+from clearml_agent.session import get_config_file_switch
 from clearml_agent.glue.definitions import (
     ENV_START_AGENT_SCRIPT_PATH,
     ENV_DEFAULT_EXECUTION_AGENT_ARGS,
@@ -501,6 +504,10 @@ class K8sIntegration(Worker):
             'agent.git_pass: "{}"'.format(git_pass) if git_pass else '',
             'agent.git_host: "{}"'.format(git_host) if git_host else '',
             'agent.git: {}'.format(json.dumps(git_section)) if git_section else '',
+        ] + [
+            # the values this glue uses: the end of ~/clearml.conf wins over the image's configuration files
+            '{}: {}'.format(key, json.dumps(get_config_file_switch(session=self._session, key=key)))
+            for key in CONFIG_FILE_ONLY_KEYS
         ]
 
     def run_one_task(self, queue: Text, task_id: Text, worker_args=None, task_session=None, **_):
@@ -567,7 +574,8 @@ class K8sIntegration(Worker):
                 session, task_id,
                 docker_image=container.get("image"),
                 docker_arguments=container.get("arguments"),
-                docker_bash_script=container.get("setup_shell_script")
+                docker_bash_script=container.get("setup_shell_script"),
+                dont_hide_keys=DockerArgsSanitizer.get_dont_hide_keys(session=self._session),
             )
 
         # get the clearml.conf encoded file, make sure we use system packages!

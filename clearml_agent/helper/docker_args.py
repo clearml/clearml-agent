@@ -1,7 +1,8 @@
+import base64
 import re
 import shlex
-from typing import Tuple, List, TYPE_CHECKING, Optional
-from urllib.parse import urlunparse, urlparse
+from typing import Tuple, List, TYPE_CHECKING, Optional, Iterable, Mapping, Union
+from urllib.parse import urlunparse, urlparse, quote
 
 from clearml_agent.definitions import (
     ENV_AGENT_GIT_PASS,
@@ -11,6 +12,7 @@ from clearml_agent.definitions import (
     ENV_AGENT_AUTH_TOKEN,
     ENV_DOCKER_IMAGE,
     ENV_DOCKER_ARGS_HIDE_ENV,
+    ENV_DOCKER_ARGS_DONT_HIDE_ENV,
     ENV_FORCE_HOST_MACHINE_IP,
 )
 from clearml_agent.helper.sdk_client.utilities.networking import get_private_ip
@@ -21,56 +23,362 @@ if TYPE_CHECKING:
     from clearml_agent.session import Session
 
 
-# Env var names that look like credentials (e.g. ANTHROPIC_API_KEY, HF_TOKEN, DB_PASSWORD). Vault `environment`
-# sections and extra_docker_arguments carry arbitrary user secrets whose names are not known in advance.
-_SECRET_WORD = r"(?:key|secret|token|pass|credential)"
-_SECRET_NAME = r"[A-Za-z0-9_]*{}[A-Za-z0-9_]*".format(_SECRET_WORD)
+# Env var names that look like credentials (e.g. ANTHROPIC_API_KEY, HF_TOKEN, DB_PASSWORD, DB_PWD, GITHUB_PAT).
+# Vault `environment` sections and extra_docker_arguments carry arbitrary user secrets whose names are not known
+# in advance. AUTHOR (GIT_AUTHOR_NAME) is not a credential, AUTHORIZATION is.
+_SECRET_WORD = r"(?:key|secret|token|pass|pwd|auth(?!or(?!i[sz]))|credential|(?<![a-z])pat(?![a-z]))"
+
+
+def _secret_name(chars):
+    """
+    A run of `chars` that contains a secret word. The word is looked up once and the run is then matched whole:
+    `[chars]*word[chars]*` rescans the rest of a long run for every secret word in it, which takes minutes on a
+    long setup script (any task can set one)
+    """
+    return r"(?=[{0}]*?{1})[{0}]+".format(chars, _SECRET_WORD)
+
+
+_SECRET_NAME = _secret_name("A-Za-z0-9_")
 _SECRET_ENV_NAME_RE = re.compile(r"(?i)^{}$".format(_SECRET_NAME))
-# One shell word: quoted, a $(...) substitution, or a bare run up to a separator.
-_SHELL_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|\$\([^)\n]*\)|[^\s\"',;\]|&<>]+)"
+
+# Parts of a name that make it a credential's name for masking task output (is_credential_name): a part that ends with
+# a credential word (PGPASSWORD, DBPASS, ADMINPWD, SSHKEY, HFTOKEN) or with the plural of key or password (API_KEYS),
+# and the words of _CREDENTIAL_NAME_PARTS as a whole part. Plural tokens are model settings (MAX_TOKENS, STOP_TOKENS,
+# SPECIAL_TOKENS hold `<|endoftext|>`)
+_CREDENTIAL_NAME_ENDING_RE = re.compile(r"(?:pass(?:word|wd|phrase)?|pwd|key|secret|token)$|(?:key|password)s$")
+_CREDENTIAL_NAME_PARTS = frozenset(("auth", "authorization", "cred", "creds", "credential", "credentials", "pat",
+                                    "passcode"))
+# parts that end with a credential word and are not one
+_NOT_CREDENTIAL_NAME_PARTS = frozenset(("bypass", "compass", "multipass", "lowpass", "highpass", "bandpass", "oldpwd",
+                                        "monkey", "hotkey", "hotkeys", "turkey", "routingkey", "routingkeys"))
+# a last part that tells where or what kind a credential is, not the credential (SSH_KEY_PATH, TOKEN_URL, KEY_NAME,
+# TOKEN_TYPE); ID is not one of them: aws_access_key_id is a credential
+_METADATA_NAME_ENDINGS = frozenset(("dir", "path", "file", "folder", "url", "endpoint", "type", "name"))
+# a part that makes a name a public key's (PUB_KEY, PUBKEY, PUBLIC_KEY, publicKey)
+_PUBLIC_NAME_PART_RE = re.compile(r"pub(?:lic)?(?:keys?)?$")
+_NAME_PART_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def is_credential_name(name):
+    # type: (str) -> bool
+    """
+    Whether `name` is a credential's name by a strict rule, for masking task output by value: a part of it is a
+    credential word or ends with one, the parts split on any other character, camelCase and digits, and its last part
+    is not one of _METADATA_NAME_ENDINGS and no part is a public one. HF_TOKEN, aws_access_key_id, npmAuthToken,
+    GITHUB_PAT, PGPASSWORD, DBPASS and API_KEYS are; TOKENIZER_NAME, KEYCLOAK_REALM, keyserver, PASSPORT_ID,
+    PROXY_BYPASS, MAX_TOKENS, SSH_KEY_PATH and PUBLIC_KEY are not (the printouts mask those too: a false positive costs
+    less there)
+    """
+    parts = [part.lower() for part in _NAME_PART_RE.findall(name)]
+    if not parts or parts[-1] in _METADATA_NAME_ENDINGS or any(_PUBLIC_NAME_PART_RE.match(part) for part in parts):
+        return False
+    return any(
+        part in _CREDENTIAL_NAME_PARTS or (
+            part not in _NOT_CREDENTIAL_NAME_PARTS and _CREDENTIAL_NAME_ENDING_RE.search(part) is not None)
+        for part in parts
+    )
+
+
+# One shell word: quoted (a quoted value may span lines), $'...', a $(...) or `...` substitution, or a bare run up to
+# a separator, a printf `\n` or `\t`, continued past any other `\` (an escaped character or a line continuation).
+# A substitution ends at the next `(` too, so an unclosed one is not scanned to the end of the line again for every
+# name before it.
+_SHELL_VALUE = (
+    r"(?:'[^']*'|\"(?:[^\"\\]|\\[\s\S])*\"|\$'(?:[^'\\]|\\[\s\S])*'|\$\([^()\n]*\)|`[^`\n]*`"
+    r"|(?:[^\s\"',;\]|&<>\\`]|\\[^nt\n]|\\\n)+)"
+)
+# The value of a `NAME = VALUE` line of a file (~/.aws/credentials, TOML, INI, YAML `NAME: VALUE`): a quoted value,
+# or the rest of the line up to the quote that ends the shell string around it (`echo 'password = a b;c' >> f`),
+# a printf `\n`, or a ` ; `, ` && `, ` || ` or ` | ` between commands (the rest of a one-line script)
+_COMMAND_SEPARATOR = r"(?:;|&&|\|\|?)(?!\S)"
+_LINE_BARE_VALUE = r"(?![ \t]|{0})(?:(?![ \t]{0})(?:[^\n'\"\\]|\\[^nt\n]))+".format(_COMMAND_SEPARATOR)
+_LINE_VALUE = r"(?:'[^'\n]*'|\"(?:[^\"\\\n]|\\.)*\"|" + _LINE_BARE_VALUE + ")"
 # Spaces between a flag and its value, including a `\` line continuation
 _SHELL_SPACE = r"(?:[ \t]|\\\n)+"
-_SECRET_ASSIGNMENT_RE = re.compile(r"(?i)\b({})(\\?=){}".format(_SECRET_NAME, _SHELL_VALUE))
+# NAME=VALUE in a shell command
+_SECRET_ASSIGNMENT_RE = re.compile(r"(?i)\b(?P<name>{})\\?=(?P<value>{})".format(_SECRET_NAME, _SHELL_VALUE))
+# NAME = VALUE with spaces or tabs on either side of the `=`, as in a file (`aws_secret_access_key = X` in
+# ~/.aws/credentials, TOML, INI). `[ $TOKEN = skip ]` compares a variable, it does not set one
+_SECRET_SPACED_ASSIGNMENT_RE = re.compile(
+    r"(?i)(?<!\$)\b(?P<name>{})(?:[ \t]+\\?=|\\?=(?=[ \t]))[ \t]*(?P<value>{})".format(_SECRET_NAME, _LINE_VALUE)
+)
 # `--password X`, `--token=X`, `--api-key X`. `--password-stdin` takes no value. Flags that only look like
 # credentials (`--keyserver`) are masked too: in a printout a false positive costs less than a leak.
-_SECRET_FLAG_RE = re.compile(r"(?i)((?<!\S)--[A-Za-z0-9_-]*{}[A-Za-z0-9_-]*(?<!-stdin)(?:{}|=))(?!-){}".format(
-    _SECRET_WORD, _SHELL_SPACE, _SHELL_VALUE
+_SECRET_FLAG_RE = re.compile(r"(?i)(?<!\S)--(?P<name>{})(?<!-stdin)(?:{}|=)(?!-)(?P<value>{})".format(
+    _secret_name("A-Za-z0-9_-"), _SHELL_SPACE, _SHELL_VALUE
 ))
-# `docker login -u user -p X` (podman, helm registry, oras...); outside a login command `-p` is usually a port.
-_LOGIN_SHORT_PASSWORD_RE = re.compile(r"((?<!\S)login(?!\S)(?:[^\n;|&]|\\\n)*?\s-p(?:{}|=)?){}".format(
-    _SHELL_SPACE, _SHELL_VALUE
+# Options of a command, one after the other: `--name`, `--name=value` or `--name value`. A value never starts with
+# `-` and is never the word `set`, so each run of words has one reading (no backtracking through the ways to split it).
+# At most 8 of them: a run can hold the next `config` or `poetry config` (as a value, or in `--config`), and from each
+# of them in a line of `config --a config --a ...` it would be read again to the end of the line
+_OPTION = r"[ \t]+(?:--?[A-Za-z][\w-]*(?:=\S*|[ \t]+(?!set(?!\S))[^\s-]\S*)?|--)"
+_OPTIONS = r"(?:{}){{0,8}}".format(_OPTION)
+# `aws configure set aws_secret_access_key X` (or `default.aws_secret_access_key`, `--profile p` before or after),
+# `npm config set //registry.npmjs.org/:_authToken X`: a setting whose name looks like a credential
+_CONFIG_SET_RE = re.compile(r"(?i)\bconfig(?:ure)?{}[ \t]+set[ \t]+(?P<name>{}){}(?P<value>{})".format(
+    _OPTIONS, _secret_name("A-Za-z0-9_.:/@-"), _SHELL_SPACE, _SHELL_VALUE
 ))
-# `curl -u user:password`
-_USER_PASSWORD_RE = re.compile(r"((?<!\S)(?:-u|--user){}[^\s:'\"]+:)(?!//)[^\s'\"]+".format(_SHELL_SPACE))
-# `echo X | docker login --password-stdin`: the password is whatever is echoed into the pipe.
-_PASSWORD_STDIN_RE = re.compile(r"(\b(?:echo|printf)\b)[^|\n;&]*(\|[^\n;&]*--password-stdin)")
-# `... --password-stdin <<< X`, `gh auth login --with-token <<< X`
-_HERE_STRING_RE = re.compile(r"(<<<\s*){}".format(_SHELL_VALUE))
-# `https://user:password@host`, `redis://:password@host` anywhere in the text (git clone, pip --index-url)
-_URL_PASSWORD_RE = re.compile(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@'\"]*:)[^\s/@'\"]+@")
-# `Authorization: Bearer X`, `PRIVATE-TOKEN: X`, `X-Api-Key: X` headers
-_SECRET_HEADER_RE = re.compile(
-    r"(?i)(\b(?:authorization|[A-Za-z0-9-]*{}[A-Za-z0-9-]*):[ \t]+(?:(?:bearer|basic|token)[ \t]+)?)[^\s'\"]+".format(
-        _SECRET_WORD
+# `poetry config http-basic.<repo> <user> X` (the user is shown), `poetry config pypi-token.<repo> X`
+_POETRY_CREDENTIALS_RE = re.compile(
+    r"\bpoetry[ \t]+config{0}[ \t]+(?:http-basic\.\S+[ \t]+{1}|pypi-token\.\S+)[ \t]+(?P<value>{1})".format(
+        _OPTIONS, _SHELL_VALUE
     )
 )
+# `wandb login KEY`, also after options (`--relogin`, `--cloud`, `--host URL`). --host and --base-url are the only
+# options that take a value, so each run of options has one reading. A key has a digit (W&B keys are hex or longer
+# random strings): prose such as `echo run wandb login first` is left alone
+_WANDB_LOGIN_RE = re.compile(
+    r"\bwandb{0}login(?:{0}(?:--(?:host|base-url)(?:=|{0})\S+|--?(?!(?:host|base-url)(?![\w-]))[A-Za-z][\w-]*))*"
+    r"{0}(?!-)(?=\S*\d)(?P<value>{1})".format(_SHELL_SPACE, _SHELL_VALUE)
+)
+# netrc `password X`: after `machine host` or `default` (with its login, account or port) on the same line, or
+# starting a line (a here-document) or following a `\n` (and `\t`) in printf text. Prose (`echo Enter password for
+# user`) is neither. An entry starts after a space, a line break, a quote or a printf `\n`, so each entry of
+# `printf 'machine a login u password X\nmachine b login v password Y\n'` is one. A login, account or port is never a
+# word that starts an entry: `default` has no host, so in `default login default login ...` each `default` would also
+# be the login before it, and the search from each entry would run through all the entries after it.
+_NETRC_ENTRY_START = r"(?:(?<![^\s'\"])|(?<=\\n))(?=machine[ \t]+\S|default[ \t]+(?:login|account)[ \t])"
+_NETRC_PASSWORD_RE = re.compile(
+    r"(?m)(?:" + _NETRC_ENTRY_START + r"(?:machine[ \t]+\S+|default)"
+    r"(?:[ \t]+(?:login|account|port)[ \t]+(?!\S*?" + _NETRC_ENTRY_START + r")\S+)*[ \t]+"
+    r"|(?:^|(?<=\\n))(?:[ \t]|\\t)*)"
+    r"password(?:[ \t]|\\t)+(?![=:])(?P<value>'[^'\n]*'|\"[^\"\n]*\"|(?:[^\s\"',;\]|&<>\\]|\\(?![nt]))+)"
+)
+# A quoted value of a key that looks like a credential: JSON `{"password": "X"}` (also `\"`-escaped in a shell
+# string, and with `\"` inside the value), a Python dict `'password': 'X'`, YAML `password: "X"`. The quotes stay
+# around the masked value.
+_SECRET_QUOTED_FIELD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?P<q1>(?:\\?[\"'])?)(?P<name>{})(?P=q1)[ \t]*:[ \t]*(?P<q2>\\?[\"'])"
+    r"(?P<value>(?:(?!(?P=q2))(?:\\.|[^\n\\]))*)(?P=q2)".format(_secret_name("A-Za-z0-9_-"))
+)
+# `docker login -u user -p X` (podman, helm registry, oras...); outside a login command `-p` is usually a port.
+# The search for `-p` stops at the next login, so a line of logins is not scanned to its end from each of them.
+_LOGIN_WORD = r"(?<!\S)login(?!\S)"
+_LOGIN_SHORT_PASSWORD_RE = re.compile(r"{0}(?:(?!{0})(?:[^\n;|&]|\\\n))*?\s-p(?:{1}|=)?(?P<value>{2})".format(
+    _LOGIN_WORD, _SHELL_SPACE, _SHELL_VALUE
+))
+# `curl -u user:password`
+_USER_PASSWORD_RE = re.compile(r"(?<!\S)(?:-u|--user){}[^\s:'\"]+:(?!//)(?P<value>[^\s'\"]+)".format(_SHELL_SPACE))
+# `echo X | docker login --password-stdin`, also with the pipe continued on the next line (a `\` before or after
+# the `|`): the password is whatever is echoed into the pipe. The search stops at the next echo or printf, so a line
+# of them is not scanned to its end from each of them.
+_ECHO_WORD = r"\b(?:echo|printf)\b"
+_PASSWORD_STDIN_RE = re.compile(
+    r"{0}(?P<value>(?:(?!{0})(?:[^|\n;&\\]|\\[\s\S]))*)\|(?:(?!{0})(?:[^\n;&\\]|\\[\s\S]))*?--password-stdin".format(
+        _ECHO_WORD
+    )
+)
+# `... --password-stdin <<< X`, `gh auth login --with-token <<< X`
+_HERE_STRING_RE = re.compile(r"<<<\s*(?P<value>{})".format(_SHELL_VALUE))
+# `Authorization: Bearer X`, `PRIVATE-TOKEN: X`, `X-Api-Key: X` headers, and YAML `password: X` (the value runs to the
+# end of the line, see _LINE_VALUE; a quoted value is _SECRET_QUOTED_FIELD_RE's). A name only starts where a run of
+# name characters starts: starting again after every `-` of a long run would rescan the rest of the run each time.
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9-])(?P<name>authorization|{}):[ \t]+(?:(?:bearer|basic|token)[ \t]+)?(?P<value>{})".format(
+        _secret_name("A-Za-z0-9-"), _LINE_BARE_VALUE
+    )
+)
+# `X-Api-Key:X`, `PRIVATE-TOKEN:X`: a header without a space after the colon (curl -H 'X-Api-Key:X'). The name has a
+# `-`, as header names do, and is not in a URL, so `key:value` text and `https://user:password@host` are left alone.
+_SECRET_DASHED_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9/-])(?=[A-Za-z0-9]*-)(?P<name>{}):(?!//)(?P<value>[^\s'\"]+)".format(
+        _secret_name("A-Za-z0-9-")
+    )
+)
+# A PEM private key (OPENSSH, RSA, EC, ENCRYPTED, PKCS#8, a PGP PRIVATE KEY BLOCK) on lines of its own or with printf
+# `\n` between them: the body is masked, the BEGIN and END lines are shown. Public keys and certificates are not
+# matched. The body never holds `-----`, so the search from a BEGIN line without an END line stops at the next one.
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?P<label>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----(?:\\n|\r?\n)"
+    r"(?P<value>(?:(?!-----)[\s\S])+?)(?:\\n|\r?\n)[ \t]*-----END (?P=label)-----"
+)
+_PRIVATE_KEY_LINE_BREAK_RE = re.compile(r"\\n|\r?\n")
+
+MASKED_CREDENTIAL = "********"
+
+# A docker env option attached to its NAME=value: `--env=NAME=value`, `-eNAME=value` or `-e=NAME=value`, and
+# `-dteNAME=value` or `-dte=NAME=value` (`-e` after other short options). A docker argument list item holding one is one
+# word, and the name of a NAME=value assignment in text starts after its `-`
+_ATTACHED_ENV_OPTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:--env=|-[dtiPq]*e=?(?=[^-\s]))")
+# A docker env option whose NAME=value is the next argument list item: `-e`, `--env`, and `-ite` (`-e` after other
+# short options that take no value)
+_ENV_OPTION_RE = re.compile(r"--env|-[dtiPq]*e")
+
+# The agent admin's docker setup scripts. They are printed in every task's log (the configuration printout, the
+# docker command), and a credential in them can take a form the masking does not recognize, so the printouts leave
+# them out unless agent.hide_docker_scripts is false.
+DOCKER_SCRIPT_KEYS = (
+    "agent.extra_docker_shell_script", "agent.docker_init_bash_script", "agent.docker_preprocess_bash_script",
+)
+
+# matches the "user:password@" or "user@" part of a URL such as "https://user:password@host/repo.git"
+# the user may be empty ("https://:token@host/repo.git"), and the password is everything up to the last "@"
+# before the path, so a password containing an unquoted "@" does not get partially printed.
+# A scheme is at most 63 characters: in a long run of scheme characters (`a-a-a-...`) every word boundary could
+# start one, and an unbounded scheme would be rescanned to the end of the run from each of them
+_URL_SCHEME = r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,62}://"
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?P<scheme>" + _URL_SCHEME + r")(?P<user>[^/@\s:'\"]*)(?::(?P<password>[^/\s'\"]*))?@"
+)
+# a token in the path of a conda channel URL: https://conda.anaconda.org/t/<token>/<channel>
+_URL_PATH_TOKEN_RE = re.compile(_URL_SCHEME + r"[^\s/'\"]+(?:/[^\s/'\"]+)*?/t/(?P<value>[^\s/'\"]+)")
+
+# passwords that are not the secret, the access token is then passed as the user
+# (e.g. "https://token@host/repo.git", "https://token:x-oauth-basic@host/repo.git")
+_PLACEHOLDER_PASSWORDS = ("", "x-oauth-basic")
+
+# matches the credentials of an authorization header, e.g. http.extraheader="Authorization: Bearer token"
+_AUTHORIZATION_HEADER_RE = re.compile(
+    r"(?P<prefix>\bAuthorization:\s*(?:Bearer|Basic)\s+)(?P<value>[^\s'\"]+)", re.IGNORECASE
+)
+
+# a shorter secret is not masked as a literal: it is replaced as a plain substring, so it would also hide
+# unrelated output (a password of "1234" masks part of a commit id, "git" masks every git command).
+# A password in a URL or in an authorization header is masked regardless of its length
+MIN_LITERAL_SECRET_LENGTH = 8
 
 
-def sanitize_secrets_in_text(s: str) -> str:
+def _mask_url_credentials(match, found=None):
+    scheme, user, password = match.group("scheme", "user", "password")
+    if (password or "").lower() in _PLACEHOLDER_PASSWORDS and scheme.lower().endswith(("http://", "https://")):
+        # there is no real password, so the user might be an access token.
+        # This is only done for http(s), the user of other URLs is not a secret (e.g. "ssh://git@host/repo.git")
+        if user and found is not None:
+            found.add((None, user))
+        user = user and MASKED_CREDENTIAL
+    if password:
+        if found is not None:
+            found.add((None, password))
+        password = MASKED_CREDENTIAL
+    return "{}{}{}@".format(scheme, user, "" if password is None else ":" + password)
+
+
+_QUOTED_VALUE_RE = re.compile(r"(\\?[\"'])([\s\S]*)\1\Z")
+
+
+def _secret_value(text):
+    # type: (str) -> str
+    """A masked value as the program reading it gets it: without line continuations, surrounding spaces and quotes"""
+    value = text.replace("\\\n", "").strip()
+    match = _QUOTED_VALUE_RE.match(value)
+    return match.group(2) if match else value
+
+
+def literal_secrets_re(secrets):
+    # type: (Iterable[str]) -> Optional[re.Pattern]
+    """
+    One pattern for the literal secrets of mask_credentials: each secret of at least MIN_LITERAL_SECRET_LENGTH
+    characters and its URL-quoted form, longest first so a secret containing another one is masked whole.
+    None if there is nothing to mask
+    """
+    variants = {
+        variant
+        for secret in secrets if secret and len(secret) >= MIN_LITERAL_SECRET_LENGTH
+        for variant in (secret, quote(secret, safe=""))
+    }
+    if not variants:
+        return None
+    return re.compile("|".join(re.escape(variant) for variant in sorted(variants, key=len, reverse=True)))
+
+
+def _match_name(match):
+    # type: (re.Match) -> Optional[str]
+    """The "name" group of a match, without a docker env option attached to it (`-eNAME=value`, `-dteNAME=value`)"""
+    name = match.groupdict().get("name")
+    start = match.start("name") if name else 0
+    option = _ATTACHED_ENV_OPTION_RE.match(match.string, start - 1) if start else None
+    return name[option.end() - start:] if option else name
+
+
+def _masker(found=None, masked=MASKED_CREDENTIAL):
+    """
+    A re.sub replacement that replaces the "value" group of the match with `masked`, and adds (name, value) to
+    `found`: the name the value was given under (see _match_name), None for a value whose format alone tells it is a
+    credential (a URL password, a login -p password, a netrc password...)
+    """
+    def replace(match):
+        if found is not None:
+            found.add((_match_name(match=match), _secret_value(text=match.group("value"))))
+        return match.string[match.start():match.start("value")] + masked + match.string[match.end("value"):match.end()]
+    return replace
+
+
+def _mask_private_key(match, found=None):
+    """The body of a _PRIVATE_KEY_RE match masked; each line of it is added to `found` (cat prints a key by line)"""
+    if found is not None:
+        found.update((None, line.strip()) for line in _PRIVATE_KEY_LINE_BREAK_RE.split(match.group("value")))
+    return _masker()(match)
+
+
+def mask_credentials(output, secrets=(), found=None):
+    # type: (Optional[Union[str, bytes]], Iterable[str], Optional[set]) -> Optional[Union[str, bytes]]
+    """
+    Mask passwords embedded in URLs (any URL, not only a specific one), conda channel tokens (`/t/<token>/`) and
+    authorization headers, as well as any literal secret of at least MIN_LITERAL_SECRET_LENGTH characters (and its
+    URL-quoted form) appearing in `output`. Returns the same type (str or bytes) as given.
+    The user of an http(s) URL without a password is masked as well, since it might be an access token.
+
+    :param found: if given, (None, value) is added to it for each masked URL password, token and header credential
+    """
+    if not output:
+        return output
+    is_bytes = isinstance(output, (bytes, bytearray))
+    text = output.decode("utf-8", errors="replace") if is_bytes else output
+    text = _URL_CREDENTIALS_RE.sub(lambda match: _mask_url_credentials(match=match, found=found), text)
+    text = _URL_PATH_TOKEN_RE.sub(_masker(found=found), text)
+    text = _AUTHORIZATION_HEADER_RE.sub(_masker(found=found), text)
+    literal_secrets = literal_secrets_re(secrets=secrets)
+    if literal_secrets:
+        text = literal_secrets.sub(MASKED_CREDENTIAL, text)
+    return text.encode("utf-8") if is_bytes else text
+
+
+def sanitize_secrets_in_text(s, secrets=(), dont_hide_keys=(), found=None):
+    # type: (str, Iterable[str], Iterable[str], Optional[set]) -> str
     """
     Masks credentials in free text (bash scripts, embedded clearml.conf snippets) where the names are not known:
-    NAME=VALUE assignments and command line flags whose name looks like a credential, login passwords passed with
-    -p, curl -u user:password, text piped into --password-stdin or passed as a here-string, passwords in URLs
-    and credential headers.
+    NAME=VALUE (or NAME = VALUE) assignments, command line flags and `config set` / `configure set` settings whose
+    name looks like a credential, quoted JSON / YAML / dict values of such keys, poetry http-basic passwords and pypi
+    tokens, `wandb login` keys, netrc passwords, login passwords passed with -p, curl -u user:password, text piped into
+    --password-stdin or passed as a here-string, credentials in URLs (see mask_credentials), credential headers and
+    the bodies of PEM private keys.
+
+    :param secrets: values to mask wherever they appear (see mask_credentials)
+    :param dont_hide_keys: names whose NAME=VALUE assignments are not masked for their name
+    :param found: if given, (name, value) is added to it for each masked value (see _masker), so they can be masked
+        by value where their format is not recognized (e.g. in the output of a script that writes them to a file and
+        prints it)
     """
-    s = _URL_PASSWORD_RE.sub("\\1********@", s)
-    s = _SECRET_HEADER_RE.sub("\\1********", s)
-    s = _USER_PASSWORD_RE.sub("\\1********", s)
-    s = _SECRET_ASSIGNMENT_RE.sub("\\1\\2********", s)
-    s = _SECRET_FLAG_RE.sub("\\1********", s)
-    s = _LOGIN_SHORT_PASSWORD_RE.sub("\\1********", s)
-    s = _HERE_STRING_RE.sub("\\1********", s)
-    return _PASSWORD_STDIN_RE.sub("\\1 ******** \\2", s)
+    masker = _masker(found=found)
+    assignment = (lambda m: m.group(0) if _match_name(match=m) in dont_hide_keys else masker(m))
+    # literal secrets first: the patterns below could mask the first word of one and leave the rest
+    s = mask_credentials(s, secrets=secrets, found=found)
+    s = _PRIVATE_KEY_RE.sub(lambda match: _mask_private_key(match=match, found=found), s)
+    s = _SECRET_QUOTED_FIELD_RE.sub(masker, s)
+    s = _SECRET_HEADER_RE.sub(masker, s)
+    s = _SECRET_DASHED_HEADER_RE.sub(masker, s)
+    s = _USER_PASSWORD_RE.sub(masker, s)
+    s = _SECRET_SPACED_ASSIGNMENT_RE.sub(assignment, s)
+    s = _SECRET_ASSIGNMENT_RE.sub(assignment, s)
+    s = _SECRET_FLAG_RE.sub(masker, s)
+    s = _CONFIG_SET_RE.sub(masker, s)
+    s = _POETRY_CREDENTIALS_RE.sub(masker, s)
+    s = _WANDB_LOGIN_RE.sub(masker, s)
+    s = _NETRC_PASSWORD_RE.sub(masker, s)
+    s = _LOGIN_SHORT_PASSWORD_RE.sub(masker, s)
+    s = _HERE_STRING_RE.sub(masker, s)
+    return _PASSWORD_STDIN_RE.sub(_masker(found=found, masked=" ******** "), s)
+
+
+def _sanitize_base64_script(value, secrets=(), dont_hide_keys=(), found=None):
+    # type: (str, Iterable[str], Iterable[str], Optional[set]) -> str
+    """A base64-encoded script with its credentials masked (see sanitize_secrets_in_text), as is if it is not one"""
+    try:
+        script = base64.b64decode(value, validate=True).decode("utf-8")
+    except ValueError:
+        return value
+    script = sanitize_secrets_in_text(s=script, secrets=secrets, dont_hide_keys=dont_hide_keys, found=found)
+    return base64.b64encode(script.encode("utf-8")).decode("ascii")
 
 
 def sanitize_urls(s: str) -> Tuple[str, bool]:
@@ -83,7 +391,11 @@ def sanitize_urls(s: str) -> Tuple[str, bool]:
     changed = False
     for k in range(len(tokens)):
         if "@" in tokens[k]:
-            res = urlparse(tokens[k])
+            try:
+                res = urlparse(tokens[k])
+            except ValueError:
+                # not a valid URL (`http://user@[fe80::1`), its password is left to sanitize_secrets_in_text
+                continue
             if regex.match(res.netloc):
                 changed = True
                 tokens[k] = urlunparse((
@@ -101,18 +413,185 @@ class DockerArgsSanitizer:
     _machine_ip = None
 
     @classmethod
-    def sanitize_docker_command(cls, session, docker_command):
-        # type: (Session, List[str]) -> List[str]
+    def sanitize_docker_command(
+            cls, session, docker_command, secret_env=None, force=False, dont_hide_keys=(), found=None):
+        # type: (Session, List[str], Optional[Mapping[str, str]], bool, Iterable[str], Optional[set]) -> List[str]
+        """
+        :param secret_env: environment variables to hide whatever their names (e.g. vault environment values):
+            their `-e NAME=value` and `--env=NAME=value` values, and their values of at least
+            MIN_LITERAL_SECRET_LENGTH characters wherever they appear
+        :param force: mask even when agent.hide_docker_command_env_vars is disabled (e.g. to tell whether the
+            command holds credentials)
+        :param dont_hide_keys: names not to hide for looking like credentials (see get_dont_hide_keys). Names hidden
+            by name anyway (extra_keys, the agent's own credentials, secret_env) stay hidden
+        :param found: if given, (name, value) is added to it for each environment variable, and for each value the
+            text masking hides (see sanitize_secrets_in_text)
+        """
         if not docker_command:
             return docker_command
 
-        enabled = (
+        enabled = force or (
             session.config.get('agent.hide_docker_command_env_vars.enabled', False) or ENV_DOCKER_ARGS_HIDE_ENV.get()
         )
         if not enabled:
             return docker_command
 
-        keys = set(session.config.get('agent.hide_docker_command_env_vars.extra_keys', []))
+        keys = cls._get_hide_keys(session=session)
+        keys.update(secret_env or ())
+        dont_hide_keys = set(dont_hide_keys or ()) - keys
+
+        parse_embedded_urls = bool(session.config.get(
+            'agent.hide_docker_command_env_vars.parse_embedded_urls', True
+        ))
+        secrets = [str(value) for value in (secret_env or {}).values()]
+
+        if found is not None:
+            # sanitize_urls below masks the credentials in URLs without telling them: they are looked for in the
+            # command as given
+            for item in docker_command:
+                if isinstance(item, str):
+                    sanitize_secrets_in_text(s=item, dont_hide_keys=dont_hide_keys, found=found)
+
+        skip_next = False
+        result = docker_command[:]
+        for i, item in enumerate(docker_command):
+            if skip_next:
+                skip_next = False
+                continue
+            try:
+                # an env option and its NAME=value as two tokens, or as one --env=NAME=value, -eNAME=value,
+                # -e=NAME=value or -dteNAME=value token
+                attached = _ATTACHED_ENV_OPTION_RE.match(item) if isinstance(item, str) else None
+                if isinstance(item, str) and _ENV_OPTION_RE.fullmatch(item):
+                    index, prefix = i + 1, ""
+                    skip_next = True
+                elif attached:
+                    index, prefix = i, attached.group()
+                else:
+                    index = None
+                if index is not None:
+                    key, sep, val = result[index][len(prefix):].partition("=")
+                    if not sep:
+                        continue
+                    if found is not None:
+                        found.add((key, val))
+                    if key in ENV_DOCKER_IMAGE.vars:
+                        # special case - this contains a complete docker command
+                        val = " ".join(cls.sanitize_docker_command(
+                            session=session, docker_command=re.split(r"\s", val), secret_env=secret_env, force=force,
+                            dont_hide_keys=dont_hide_keys, found=found))
+                    elif key in keys or (_SECRET_ENV_NAME_RE.match(key) and key not in dont_hide_keys):
+                        val = "********"
+                    elif key == "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64":
+                        # agent.docker_preprocess_bash_script in bootstrap mode: decoding it is all it takes to read it
+                        val = _sanitize_base64_script(
+                            value=val, secrets=secrets, dont_hide_keys=dont_hide_keys, found=found)
+                    elif parse_embedded_urls:
+                        val = sanitize_urls(val)[0]
+                    result[index] = "{}{}={}".format(prefix, key, val)
+                elif parse_embedded_urls and not item.startswith("-"):
+                    item, changed = sanitize_urls(item)
+                    if changed:
+                        result[i] = item
+            except (KeyError, TypeError, IndexError):
+                pass
+
+        # setup scripts (extra_docker_shell_script, docker_init_bash_script) are embedded in the command
+        return [
+            sanitize_secrets_in_text(s=item, secrets=secrets, dont_hide_keys=dont_hide_keys)
+            if isinstance(item, str) else item for item in result
+        ]
+
+    @classmethod
+    def sanitize_container(cls, session, container, dont_hide_keys=()):
+        # type: (Session, Optional[Mapping], Iterable[str]) -> dict
+        """
+        Returns a copy of a container section or a match rule (image, arguments, setup_shell_script) with the
+        credentials in its arguments and setup script masked, whatever agent.hide_docker_command_env_vars.enabled
+        says. Masked before serializing: the masking patterns expect shell text, not JSON-escaped text.
+
+        :param dont_hide_keys: names not to hide for looking like credentials (see get_dont_hide_keys)
+        """
+        container = dict(container or {})
+        arguments = container.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = shlex.split(arguments)
+            except ValueError:
+                arguments = [arguments]
+        if arguments:
+            container["arguments"] = cls.sanitize_docker_command(
+                session=session, docker_command=[str(arg) for arg in arguments], force=True,
+                dont_hide_keys=dont_hide_keys)
+        script = container.get("setup_shell_script")
+        if isinstance(script, (list, tuple)):
+            # masked as the script it runs as, so a command continued on the next line is masked whole
+            script = "\n".join(str(line) for line in script)
+        if script:
+            container["setup_shell_script"] = sanitize_secrets_in_text(s=str(script), dont_hide_keys=dont_hide_keys)
+        return container
+
+    @staticmethod
+    def split_arguments(arguments):
+        # type: (Union[str, Iterable, None]) -> List[str]
+        """
+        Docker arguments as separate words. A string (e.g. agent.default_docker.arguments given as
+        "-e NAME=value --ipc=host"), or a list item that holds an option with what follows it ("-e NAME=value"), is
+        split as the shell would, or on whitespace if its quotes do not close. Any other list item is one word: the
+        value of the option before it ("NAME=two words"), or an environment variable with its value
+        ("--env=NAME=two words", "-eNAME=two words")
+        """
+        words = []
+        for argument in [arguments] if isinstance(arguments, str) else arguments or ():
+            argument = str(argument)
+            if not isinstance(arguments, str) and (
+                    not argument.startswith("-") or _ATTACHED_ENV_OPTION_RE.match(argument)):
+                words.append(argument)
+                continue
+            try:
+                words += shlex.split(argument)
+            except ValueError:
+                words += argument.split()
+        return words
+
+    @staticmethod
+    def get_dont_hide_keys(session, environment=True):
+        # type: (Session, bool) -> set
+        """
+        agent.hide_docker_command_env_vars.dont_hide_keys and CLEARML_AGENT_DOCKER_ARGS_DONT_HIDE_ENV: names that only
+        look like credentials (e.g. TOKENIZERS_PARALLELISM). Read from the agent's configuration file without the
+        session's vaults (a task session, or an agent that runs a task with its owner's token, holds the owner's
+        vaults), and a task must not be able to show what the agent hides. The names the agent hides by name
+        (extra_keys, CLEARML_AGENT_DOCKER_ARGS_HIDE_ENV, its own credentials) stay hidden
+
+        :param environment: also read CLEARML_AGENT_DOCKER_ARGS_DONT_HIDE_ENV. Only in the agent's own process
+            (daemon, glue): in a task's container the environment is the task's
+        """
+        config = session.config if session.pre_vault_config is None else session.pre_vault_config
+        keys = set(config.get('agent.hide_docker_command_env_vars.dont_hide_keys', None) or [])
+        if environment and ENV_DOCKER_ARGS_DONT_HIDE_ENV.get():
+            keys.update(shlex.split(ENV_DOCKER_ARGS_DONT_HIDE_ENV.get().strip()))
+        return keys - DockerArgsSanitizer._get_hide_keys(session=session)
+
+    @staticmethod
+    def get_credential_names(session):
+        # type: (Session) -> set
+        """
+        Names whose values are credentials whatever they look like: the names hidden by name (see _get_hide_keys)
+        """
+        return DockerArgsSanitizer._get_hide_keys(session=session)
+
+    @staticmethod
+    def _get_hide_keys(session):
+        # type: (Session) -> set
+        """
+        Names whose values are hidden whatever they look like: agent.hide_docker_command_env_vars.extra_keys (the
+        agent's configuration file's and those the session's vaults add: a vault cannot drop one),
+        CLEARML_AGENT_DOCKER_ARGS_HIDE_ENV and the agent's own credentials
+        """
+        keys = set(session.config.get('agent.hide_docker_command_env_vars.extra_keys', None) or [])
+        if session.pre_vault_config is not None:
+            keys.update(session.pre_vault_config.get('agent.hide_docker_command_env_vars.extra_keys', None) or [])
         if ENV_DOCKER_ARGS_HIDE_ENV.get():
             keys.update(shlex.split(ENV_DOCKER_ARGS_HIDE_ENV.get().strip()))
         keys.update(
@@ -122,40 +601,18 @@ class DockerArgsSanitizer:
             ENV_AZURE_ACCOUNT_KEY.vars,
             ENV_AGENT_AUTH_TOKEN.vars,
         )
+        return keys
 
-        parse_embedded_urls = bool(session.config.get(
-            'agent.hide_docker_command_env_vars.parse_embedded_urls', True
-        ))
-
-        skip_next = False
-        result = docker_command[:]
-        for i, item in enumerate(docker_command):
-            if skip_next:
-                skip_next = False
-                continue
-            try:
-                if item in ("-e", "--env"):
-                    key, sep, val = result[i + 1].partition("=")
-                    if not sep:
-                        continue
-                    if key in ENV_DOCKER_IMAGE.vars:
-                        # special case - this contains a complete docker command
-                        val = " ".join(cls.sanitize_docker_command(session, re.split(r"\s", val)))
-                    elif key in keys or _SECRET_ENV_NAME_RE.match(key):
-                        val = "********"
-                    elif parse_embedded_urls:
-                        val = sanitize_urls(val)[0]
-                    result[i + 1] = "{}={}".format(key, val)
-                    skip_next = True
-                elif parse_embedded_urls and not item.startswith("-"):
-                    item, changed = sanitize_urls(item)
-                    if changed:
-                        result[i] = item
-            except (KeyError, TypeError):
-                pass
-
-        # setup scripts (extra_docker_shell_script, docker_init_bash_script) are embedded in the command
-        return [sanitize_secrets_in_text(item) if isinstance(item, str) else item for item in result]
+    @staticmethod
+    def get_env_vars(docker_args):
+        # type: (Optional[List[str]]) -> dict
+        """
+        NAME to value of the environment variables docker_args set: `-e NAME=value` and `--env NAME=value` pairs, and
+        `--env=NAME=value` tokens
+        """
+        values = DockerArgsSanitizer._switch_values(docker_args=docker_args or [], switch="e")
+        values += DockerArgsSanitizer._switch_values(docker_args=docker_args or [], switch="env")
+        return dict(value.partition("=")[::2] for value in values if "=" in value)
 
     @staticmethod
     def get_list_of_switches(docker_args: List[str]) -> List[str]:

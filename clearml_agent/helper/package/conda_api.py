@@ -18,6 +18,7 @@ from clearml_agent.external.requirements_parser import parse
 from clearml_agent.external.requirements_parser.requirement import Requirement
 
 from clearml_agent.errors import CommandFailedError
+from clearml_agent.helper.docker_args import mask_credentials
 from clearml_agent.helper.base import (
     rm_tree, NonStrictAttrs, select_for_platform, is_windows_platform, ExecutionInfo,
     convert_cuda_version_to_float_single_digit_str, convert_cuda_version_to_int_10_base_str, )
@@ -216,7 +217,7 @@ class CondaAPI(PackageManager):
             self.path,
             "python={}".format(self.python),
         )
-        print('Executing Conda: {}'.format(command.serialize()))
+        print('Executing Conda: {}'.format(mask_credentials(command.serialize())))
         output = command.get_output(stderr=DEVNULL)
         match = re.search(
             r"\W*(.*activate) ({})".format(re.escape(str(self.path))), output
@@ -676,7 +677,7 @@ class CondaAPI(PackageManager):
             with self.temp_file("conda_env", yaml.dump(conda_env), suffix=".yml") as name:
                 print('Conda: Trying to install requirements:\n{}'.format(conda_env['dependencies']))
                 if self.session.debug_mode:
-                    print('{}:\n{}'.format(name, yaml.dump(conda_env)))
+                    print('{}:\n{}'.format(name, mask_credentials(yaml.dump(conda_env))))
                 result = self._run_command(
                     ("env", "update", "-p", self.path, "--file", name)
                 )
@@ -760,14 +761,14 @@ class CondaAPI(PackageManager):
         if not raw:
             command = (self.conda,) + command + ("--quiet", "--json")
         try:
-            print('Executing Conda: {}'.format(command.serialize()))
+            print('Executing Conda: {}'.format(mask_credentials(command.serialize())))
             result = command.get_output(stdin=DEVNULL, env=env, **kwargs)
             if self.session.debug_mode:
-                print(result)
+                print(mask_credentials(result))
         except Exception as e:
             result = e.output if hasattr(e, 'output') else ''
             if self.session.debug_mode:
-                print(result)
+                print(mask_credentials(result))
             if raw:
                 raise
         if raw:
@@ -777,7 +778,7 @@ class CondaAPI(PackageManager):
         if result.get('success', False):
             print('Pass')
         elif result.get('error'):
-            print('Conda error: {}'.format(result.get('error')))
+            print('Conda error: {}'.format(mask_credentials(str(result.get('error')))))
         return result
 
     def get_python_command(self, extra=()):

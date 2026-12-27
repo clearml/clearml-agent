@@ -14,12 +14,12 @@ from time import sleep
 from typing import Union, Text, Sequence, Any, TypeVar, Callable
 
 import psutil
-from .._vendor.furl import furl
 from .._vendor.pathlib2 import Path
 
 from .._vendor import six
 from clearml_agent.definitions import PROGRAM_NAME, CONFIG_FILE
 from clearml_agent.helper.base import bash_c, is_windows_platform, select_for_platform, chain_map
+from clearml_agent.helper.docker_args import mask_credentials
 
 PathLike = Union[Text, Path]
 
@@ -211,8 +211,12 @@ class Executable(object):
         try:
             yield
         except subprocess.CalledProcessError as e:
-            if censor_password:
-                e.cmd = [furl(word).remove(password=True).tostr() for word in e.cmd]
+            # the error text ends up in the task log, and the command may hold credentials in a URL
+            # (a pip index, a git requirement), so they are masked regardless of censor_password
+            if isinstance(e.cmd, (list, tuple)):
+                e.cmd = [mask_credentials(str(word)) for word in e.cmd]
+            else:
+                e.cmd = mask_credentials(e.cmd)
 
             if e.output and not isinstance(e.output, six.text_type):
                 e.output = e.output.decode()
@@ -257,7 +261,7 @@ class Argv(Executable):
         self._env.update(copy(envs))
 
     def call_subprocess(self, func, censor_password=False, *args, **kwargs):
-        self._log.debug("running: %s: %s", func.__name__, list(self))
+        self._log.debug("running: %s: %s", func.__name__, mask_credentials(output=str(list(self))))
         if self._env:
             env = copy(self._env)
             kwargs = copy(kwargs)

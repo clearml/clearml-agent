@@ -68,6 +68,8 @@ class Session(TokenManager):
     force_max_api_version = ENV_FORCE_MAX_API_VERSION.get()
     server_version = "1.0.0"
     user_id = None
+    # the configuration before load_vaults merged the user's vaults into it, None if it merged none
+    pre_vault_config = None
 
     # TODO: add requests.codes.gateway_timeout once we support async commits
     _retry_codes = [

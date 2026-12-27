@@ -11,6 +11,7 @@ import shutil
 
 from clearml_agent.definitions import ENV_AGENT_FORCE_UV, PIP_EXTRA_INDICES, ENV_BOOTSTRAP_UV_EXEC
 from clearml_agent.helper.base import python_version_string, rm_tree
+from clearml_agent.helper.docker_args import mask_credentials
 from clearml_agent.helper.package.base import get_specific_package_version
 from clearml_agent.helper.package.pip_api.venv import VirtualenvPip
 from clearml_agent.helper.process import Argv, DEVNULL, check_if_command_exists, find_executable
@@ -111,7 +112,7 @@ class UvConfig:
         func = kwargs.pop("func", Argv.get_output)
         argv = self.get_run_argv(*args, **kwargs)
 
-        self.log.debug("running: %s", argv)
+        self.log.debug("running: %s", mask_credentials(output=str(argv)))
 
         # synced = self._is_sync
         # self._is_sync = False

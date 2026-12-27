@@ -220,6 +220,7 @@ class _DefaultConfSession(object):
     Session with the default agent configuration
     """
     debug_mode = False
+    pre_vault_config = None
 
     def __init__(self, **overrides):
         self.config = ConfigFactory.from_dict({"agent": ConfigFactory.parse_file(str(DEFAULT_AGENT_CONF))})

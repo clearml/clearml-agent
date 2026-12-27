@@ -20,6 +20,7 @@ from .requirements import (
 from ...definitions import ENV_PACKAGE_PYTORCH_RESOLVE
 from ...external.requirements_parser.requirement import Requirement
 from ..gpu.util import detect_rocm_env
+from ..docker_args import mask_credentials
 
 OS_TO_WHEEL_NAME = {"linux": "linux_x86_64", "windows": "win_amd64"}
 
@@ -440,7 +441,7 @@ class PytorchRequirement(SimpleSubstitution):
             # print found
             print('Found PyTorch version {} matching CUDA version {}'.format(req, torch_url_key))
 
-        self.log.debug("checking url: %s", url)
+        self.log.debug("checking url: %s", mask_credentials(url))
         return url, requests.head(url, timeout=10).ok
 
     @staticmethod
@@ -557,7 +558,8 @@ class PytorchRequirement(SimpleSubstitution):
                     # return the original line
                     line = req.line
 
-                print("PyTorch: Adding index `{}` and installing `{}`".format(extra_index_url[0], line))
+                print("PyTorch: Adding index `{}` and installing `{}`".format(
+                    mask_credentials(extra_index_url[0]), line))
 
                 return line
 
@@ -578,7 +580,7 @@ class PytorchRequirement(SimpleSubstitution):
         self.validate_python_version()
         try:
             result, ok = self.get_url_for_platform(req)
-            self.log.debug('Replacing requirement "%s" with %r', req, result)
+            self.log.debug('Replacing requirement "%s" with %r', req, mask_credentials(result))
             return result
         except:
             pass
@@ -602,14 +604,14 @@ class PytorchRequirement(SimpleSubstitution):
 
         if not ok:
             if result:
-                self.log.debug("URL not found: {}".format(result))
+                self.log.debug("URL not found: {}".format(mask_credentials(result)))
             exc = PytorchResolutionError(
                 "Could not find pytorch wheel URL for: {} with cuda {} support".format(req, self.cuda_version)
             )
             # cancel exception chaining
             six.raise_from(exc, None)
 
-        self.log.debug('Replacing requirement "%s" with %r', req, result)
+        self.log.debug('Replacing requirement "%s" with %r', req, mask_credentials(result))
         return result
 
     def replace_back(self, list_of_requirements):  # type: (Dict) -> Dict
@@ -743,7 +745,7 @@ class PytorchRequirement(SimpleSubstitution):
             try:
                 if requests.get(torch_url, timeout=10).ok:
                     print('Torch ROCm {}.{} {}index page found, adding `{}`'.format(
-                        major, minor, 'nightly ' if nightly else '', torch_url))
+                        major, minor, 'nightly ' if nightly else '', mask_credentials(torch_url)))
                     self.torch_index_url_lookup[cache_key] = torch_url
                     return self.torch_index_url_lookup[cache_key], cache_key
             except Exception:
@@ -794,7 +796,7 @@ class PytorchRequirement(SimpleSubstitution):
             # noinspection PyBroadException
             try:
                 if requests.get(torch_url, timeout=10).ok:
-                    print('Torch CUDA {} index page found, adding `{}`'.format(c, torch_url))
+                    print('Torch CUDA {} index page found, adding `{}`'.format(c, mask_credentials(torch_url)))
                     self.torch_index_url_lookup[c] = torch_url
                     return self.torch_index_url_lookup[c], c
             except Exception:

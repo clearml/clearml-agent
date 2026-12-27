@@ -25,7 +25,7 @@ from os.path import basename
 from tempfile import mkdtemp, NamedTemporaryFile
 from threading import Thread
 from time import gmtime, sleep, strftime, time
-from typing import Text, Optional, Any, Tuple, List, Dict, Mapping, Union
+from typing import Text, Optional, Any, Tuple, List, Dict, Mapping, Union, Iterable
 
 from .._vendor import attr
 from .._vendor import six
@@ -170,9 +170,13 @@ from clearml_agent.helper.repo import clone_repository_cached, RepoInfo, VCS, fi
 from clearml_agent.helper.resource_monitor import ResourceMonitor
 from clearml_agent.helper.runtime_verification import check_runtime, print_uptime_properties
 from clearml_agent.helper.singleton import Singleton
-from clearml_agent.helper.docker_args import DockerArgsSanitizer, DockerArgsTemplateResolver
+from clearml_agent.helper.docker_args import (
+    MASKED_CREDENTIAL, DockerArgsSanitizer, DockerArgsTemplateResolver, is_credential_name, literal_secrets_re,
+    sanitize_secrets_in_text,
+)
 from clearml_agent.helper.repo import mask_credentials
-from clearml_agent.session import Session
+from clearml_agent.backend_config.defs import CONFIG_FILE_ONLY_KEYS
+from clearml_agent.session import Session, get_config_file_switch, get_config_secret_values
 from .events import Events
 from clearml_agent.commands import bootstrap
 
@@ -525,7 +529,8 @@ def get_task_container(session, task_id, ignore_match_rules=False, allow_force_c
             updated = False
 
         if updated:
-            print('INFO: Updating Task Container with matched rule:\n{}'.format(json.dumps(entry or {})))
+            print('INFO: Updating Task Container with matched rule:\n{}'.format(
+                json.dumps(DockerArgsSanitizer.sanitize_container(session=session, container=entry))))
 
             # make sure we pop the new added fields
             container.pop("force_container_rules", None)
@@ -568,9 +573,27 @@ def get_task_container(session, task_id, ignore_match_rules=False, allow_force_c
     return container
 
 
-def set_task_container(session, task_id, docker_image=None, docker_arguments=None, docker_bash_script=None):
+def set_task_container(
+        session, task_id, docker_image=None, docker_arguments=None, docker_bash_script=None, dont_hide_keys=()):
     if docker_arguments and isinstance(docker_arguments, str):
         docker_arguments = [docker_arguments]
+
+    # everyone who can view the task can read its container: a container whose arguments or setup script look like
+    # they hold credentials (agent.default_docker.arguments, a matched rule's setup script) is not saved, whatever
+    # agent.hide_docker_command_env_vars.enabled says. A task left without a container runs with the same defaults
+    # again. dont_hide_keys comes from the agent's own session (DockerArgsSanitizer.get_dont_hide_keys), not from
+    # `session`, which may be a task session holding the task owner's vaults.
+    # The arguments are checked word by word: an argument holding several (e.g. "-e NAME=value --ipc=host") would
+    # hide its `-e NAME=value` from the check by name
+    container = dict(
+        arguments=DockerArgsSanitizer.split_arguments(arguments=docker_arguments),
+        setup_shell_script=docker_bash_script or "")
+    shown_container = DockerArgsSanitizer.sanitize_container(
+        session=session, container=container, dont_hide_keys=dont_hide_keys)
+    if shown_container != container:
+        print("INFO: Not saving the container on Task {}: its arguments or setup script look like they hold "
+              "credentials, arguments: {}".format(task_id, shown_container["arguments"]))
+        return False
 
     if session.check_min_api_version("2.13"):
         container = dict(
@@ -964,6 +987,15 @@ class Worker(ServiceCommandSection):
 
     is_daemon = False
 
+    # where _get_docker_cmd embedded the agent admin's setup scripts (see _hide_docker_scripts)
+    _docker_cmd_scripts = ()
+    # the known secret values send_logs masks (see _set_log_secrets)
+    _log_secrets_re = None
+    # an admin setup script this long is masked whole in task output (_docker_scripts_in_container): a few commands
+    # or a command with its arguments, which ordinary output does not print with the " ; " after it. A shorter one is
+    # usually a single ordinary command (`apt-get update`, `pip install -U pip`)
+    MIN_SCRIPT_TEXT_LENGTH = 32
+
     @property
     def service(self):
         """ Worker command service endpoint """
@@ -1196,6 +1228,8 @@ class Worker(ServiceCommandSection):
         # "Running task '{}'".format(task_id)
         print(self._task_logging_start_message.format(task_id))
         task_session = task_session or self._session
+        # with the owner's token the task gets it in its environment (venv mode; in docker mode it is in the command)
+        self._set_log_secrets(known_values=[task_session.token] if self._impersonate_as_task_owner else ())
 
         # noinspection PyBroadException
         try:
@@ -1267,6 +1301,8 @@ class Worker(ServiceCommandSection):
                     'arguments', self._docker_arguments if default_docker else None)
 
             docker_setup_script = task_container.get('setup_shell_script')
+            # from the agent's own session: task_session holds the task owner's vaults
+            dont_hide_keys = DockerArgsSanitizer.get_dont_hide_keys(session=self._session)
 
             self.send_logs(
                 task_id=task_id,
@@ -1275,9 +1311,15 @@ class Worker(ServiceCommandSection):
                         task_id,
                         "default " if default_docker else '',
                         docker_image,
-                        DockerArgsSanitizer.sanitize_docker_command(self._session, docker_arguments or [])
+                        DockerArgsSanitizer.sanitize_docker_command(
+                            session=self._session, docker_command=docker_arguments or [],
+                            dont_hide_keys=dont_hide_keys)
                     )
-                ] + (['custom_setup_bash_script:\n{}\n'.format(docker_setup_script)] if docker_setup_script else []),
+                ] + (
+                    ['custom_setup_bash_script:\n{}\n'.format(
+                        sanitize_secrets_in_text(s=docker_setup_script, dont_hide_keys=dont_hide_keys))]
+                    if docker_setup_script else []
+                ),
                 level="INFO",
                 session=task_session,
             )
@@ -1343,6 +1385,7 @@ class Worker(ServiceCommandSection):
                 docker_params["docker_arguments"] = docker_args_template_resolver.resolve_from_docker_cmd(
                     full_docker_cmd=docker_params["docker_arguments"])
 
+            vault_env = {}
             # Inject the task owner's vault `environment` section as host-side `-e KEY=VAL`
             # args so they are visible to the docker container (entrypoint, init bash
             # scripts, etc.) before clearml-agent boots inside it. Only relevant when
@@ -1352,6 +1395,8 @@ class Worker(ServiceCommandSection):
                     and self._impersonate_as_task_owner \
                     and task_session.check_min_api_version("2.20"):
                 vault_env_args = self._load_vault_env_as_docker_args(task_session)
+                # hidden in the printed command, whatever their names
+                vault_env = DockerArgsSanitizer.get_env_vars(docker_args=vault_env_args)
                 if vault_env_args:
                     docker_params["extra_docker_arguments"] = (
                         list(self._extra_docker_arguments or []) + vault_env_args
@@ -1370,6 +1415,7 @@ class Worker(ServiceCommandSection):
                 )
 
             full_docker_cmd = self.docker_image_func(env_task_id=task_id, **docker_params)
+            built_docker_cmd = list(full_docker_cmd)
 
             # if we are using the default docker, update back the Task:
             if default_docker:
@@ -1381,6 +1427,7 @@ class Worker(ServiceCommandSection):
                         docker_image=docker_image,
                         docker_arguments=docker_arguments,
                         docker_bash_script=docker_setup_script,
+                        dont_hide_keys=dont_hide_keys,
                     )
                 except Exception:
                     pass
@@ -1403,7 +1450,12 @@ class Worker(ServiceCommandSection):
             # on the task's own exit(3), so the container entrypoint needs no
             # extra drain-wait step.
 
-            display_docker_command = DockerArgsSanitizer.sanitize_docker_command(self._session, full_docker_cmd)
+            self._set_log_secrets(docker_command=full_docker_cmd, secret_env=vault_env)
+            display_docker_command = DockerArgsSanitizer.sanitize_docker_command(
+                session=self._session,
+                docker_command=self._hide_docker_scripts(
+                    docker_command=full_docker_cmd, built_command=built_docker_cmd),
+                secret_env=vault_env, dont_hide_keys=dont_hide_keys)
 
             # send the actual used command line to the backend
             self.send_logs(
@@ -2577,6 +2629,11 @@ class Worker(ServiceCommandSection):
                 api = config_data.get("api")
                 if api:
                     api.pop("credentials", None)
+            # an agent that runs the task with this configuration (in a container) uses the values this agent uses
+            agent = config_data.get("agent")
+            if isinstance(agent, dict):
+                for key in CONFIG_FILE_ONLY_KEYS:
+                    agent[key.partition(".")[2]] = get_config_file_switch(session=self._session, key=key)
             if clean_api_credentials or not (self._session.access_key and self._session.secret_key):
                 self._set_task_token_expiration_threshold(config_data=config_data)
 
@@ -2942,6 +2999,8 @@ class Worker(ServiceCommandSection):
         """
         if not lines:
             return 0
+        if self._log_secrets_re:
+            lines[:] = [self._log_secrets_re.sub(MASKED_CREDENTIAL, line) for line in lines]
         print_text("".join(lines), newline=False)
 
         # remove backspaces from the text log, they look bad.
@@ -2958,6 +3017,106 @@ class Worker(ServiceCommandSection):
             print("\n### Error sending log: %s ###\n" % e)
             # revert number of sent lines (we will try next time)
             return 0
+
+    def _set_log_secrets(self, docker_command=None, secret_env=None, known_values=()):
+        # type: (Optional[List[str]], Optional[Mapping[str, str]], Iterable[str]) -> None
+        """
+        Set the values send_logs masks in every line it prints and sends, the task's output included. Task output is
+        masked only by values known to be credentials, so ordinary output stays readable (a path, a model name,
+        `max_tokens = 100`; the printouts mask those formats too, a false positive costs less there):
+        - a value given under a credential's name (is_credential_name, or a name hidden whatever it looks like:
+          extra_keys, the agent's own credentials) in the configuration, the docker arguments, docker_command (the
+          task's container arguments and setup script included) or the vault environment (secret_env), unless the
+          name is one of dont_hide_keys. The configuration with the session's vaults and without them: a vault of
+          the task's owner can drop a value of the agent's configuration file, not unmask it
+        - a value whose format alone tells it is a credential (a URL password, a login -p password, a netrc
+          password, text piped into --password-stdin...)
+        - known_values, such as the token the task runs with
+        - with agent.hide_docker_scripts on, the docker setup scripts in docker_command, whole
+        Nothing is masked when agent.mask_task_output is false.
+        """
+        if not get_config_file_switch(session=self._session, key="agent.mask_task_output"):
+            self._log_secrets_re = None
+            return
+        found = set()
+        argument_lists = [DockerArgsSanitizer.split_arguments(arguments=self._extra_docker_arguments), docker_command]
+        for config in (self._session.config, self._session.pre_vault_config):
+            if config is None:
+                continue
+            found.update(get_config_secret_values(config=config))
+            argument_lists += [
+                DockerArgsSanitizer.split_arguments(arguments=config.get("agent.extra_docker_arguments", None)),
+                DockerArgsSanitizer.split_arguments(arguments=config.get("agent.default_docker.arguments", None)),
+            ]
+        for arguments in argument_lists:
+            DockerArgsSanitizer.sanitize_docker_command(
+                session=self._session, docker_command=arguments, secret_env=secret_env, force=True, found=found)
+        found.update((secret_env or {}).items())
+        credential_names = DockerArgsSanitizer.get_credential_names(session=self._session)
+        # in a task's container (execute) the environment is the task's; vault variables stay hidden whatever their
+        # names
+        dont_hide_keys = DockerArgsSanitizer.get_dont_hide_keys(
+            session=self._session, environment=self.is_daemon) - set(secret_env or ())
+        values = {
+            str(value) for name, value in found
+            if name is None or name in credential_names or
+            (name not in dont_hide_keys and is_credential_name(name=str(name)))
+        }
+        values.update(str(value) for value in known_values if value)
+        if docker_command and get_config_file_switch(session=self._session, key="agent.hide_docker_scripts"):
+            values.update(self._docker_scripts_in_container(docker_command=docker_command))
+        # ponytail: one alternation of all the values, about 20us per 1KB line with 20 values and 600us with 150; a
+        # `value in line` precheck before the substitution is 5-20 times faster if that ever slows the log forwarding
+        self._log_secrets_re = literal_secrets_re(secrets=values)
+
+    def _docker_scripts_in_container(self, docker_command):
+        # type: (List[str]) -> set
+        """
+        The agent admin's docker setup scripts as docker_command passes them to the task's container, whole: each
+        with the " ; " after it in the bash command (/proc/1/cmdline shows it), and in bootstrap mode the values of the
+        CLEARML_PRE_CUSTOM_CMD and CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64 variables (a task that prints its environment
+        shows them). Whole texts only: a single line of a script is ordinary output too (`apt-get update`), and so is
+        a script shorter than MIN_SCRIPT_TEXT_LENGTH (the base64 text is never ordinary output)
+        """
+        values = set()
+        for index, offset, text, key in self._docker_cmd_scripts:
+            item = docker_command[index] if index < len(docker_command) else None
+            name, _, value = item.partition("=") if isinstance(item, str) else (None, None, None)
+            if name == "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64":
+                values.add(value)
+            elif len(text) >= self.MIN_SCRIPT_TEXT_LENGTH:
+                values.add(text + " ; ")
+                if name == "CLEARML_PRE_CUSTOM_CMD":
+                    values.add(value)
+        return values
+
+    def _hide_docker_scripts(self, docker_command, built_command=None):
+        # type: (List[str], Optional[List[str]]) -> List[str]
+        """
+        A copy of docker_command to print, with the agent admin's setup scripts (DOCKER_SCRIPT_KEYS) replaced by
+        a placeholder naming their setting, unless agent.hide_docker_scripts is false. docker_command itself runs
+        with the scripts.
+
+        :param built_command: docker_command as _get_docker_cmd built it, before template resolution (which can
+            rewrite a script, `${CLEARML_TASK.id}`, `$$`): an item whose script is no longer where it was built is
+            printed as it was built
+        """
+        if not get_config_file_switch(session=self._session, key="agent.hide_docker_scripts"):
+            return docker_command
+        shown = list(docker_command)
+        # from the last position back, so a replacement does not move the positions still to replace
+        for index, offset, text, key in sorted(self._docker_cmd_scripts, reverse=True):
+            placeholder = "<hidden: {}>".format(key)
+            item = shown[index] if index < len(shown) else None
+            if not (isinstance(item, str) and item[offset:offset + len(text)] == text) and built_command and \
+                    index < len(built_command):
+                item = built_command[index]
+            if isinstance(item, str) and item[offset:offset + len(text)] == text:
+                shown[index] = item[:offset] + placeholder + item[offset + len(text):]
+            else:
+                # the command was changed after it was built: hide the script wherever it is
+                shown = [word.replace(text, placeholder) if isinstance(word, str) else word for word in shown]
+        return shown
 
     def _update_commit_id(self, task_id, execution, repo_info):
         """
@@ -3192,8 +3351,11 @@ class Worker(ServiceCommandSection):
             except Exception:
                 pass
 
+        shown_container = DockerArgsSanitizer.sanitize_container(
+            session=self._session, container=dict(arguments=docker_arguments, setup_shell_script=docker_setup_script),
+            dont_hide_keys=DockerArgsSanitizer.get_dont_hide_keys(session=self._session))
         print('Building Task {} inside docker image: {} {} setup_script={}\n'.format(
-            task_id, docker_image, docker_arguments or '', docker_setup_script or ''))
+            task_id, docker_image, shown_container["arguments"] or '', shown_container["setup_shell_script"] or ''))
         full_docker_cmd = self.docker_image_func(
             docker_image=docker_image, docker_arguments=docker_arguments, docker_bash_setup_script=docker_setup_script
         )
@@ -3530,6 +3692,7 @@ class Worker(ServiceCommandSection):
             return status if ENV_PROPAGATE_EXITCODE.get() else 0
 
         self._session.print_configuration()
+        self._set_log_secrets()
 
         # now mark the task as started
         self._session.api_client.tasks.started(
@@ -5013,7 +5176,7 @@ class Worker(ServiceCommandSection):
                 # close the file before reading in install_from_file for Windows compatibility
                 package_api.install_from_file(temp_file.name)
             except Exception as e:
-                print('ERROR: Failed installing requirements.txt:\n{}'.format(requirements_text))
+                print('ERROR: Failed installing requirements.txt:\n{}'.format(mask_credentials(requirements_text)))
                 raise e
             finally:
                 if self._session.debug_mode and temp_file:
@@ -5570,7 +5733,9 @@ class Worker(ServiceCommandSection):
         print("Running in Docker{} mode (v19.03 and above) - using default docker image: {} {} {}\n".format(
             ' *standalone*' if self._standalone_mode else '',
             self._docker_image,
-            DockerArgsSanitizer.sanitize_docker_command(self._session, self._docker_arguments) or '',
+            DockerArgsSanitizer.sanitize_docker_command(
+                session=self._session, docker_command=self._docker_arguments,
+                dont_hide_keys=DockerArgsSanitizer.get_dont_hide_keys(session=self._session)) or '',
             "\n(default docker commandline override, config matching rules are ignored)"
             if self._docker_default_cmd_override else "",
         ))
@@ -5934,9 +6099,7 @@ class Worker(ServiceCommandSection):
         args = []
         for key, value in env_vars.items():
             if not key:
-                self.log.warning(
-                    f"Skipping vault environment entry with empty key for docker env injection (value={value})"
-                )
+                self.log.warning("Skipping vault environment entry with empty key for docker env injection")
                 continue
             args += ["-e", "{}={}".format(key, "" if value is None else value)]
         return args
@@ -6195,6 +6358,17 @@ class Worker(ServiceCommandSection):
         mount_poetry_cache = mount_poetry_cache or '/root/.cache/pypoetry'
         mount_git_ro = "{}.git".format(mount_ssh_ro.rstrip("/"))
 
+        # the agent admin's setup scripts in the command, for printouts to leave out (see _hide_docker_scripts):
+        # (index of the command item, offset in the item, text, setting)
+        self._docker_cmd_scripts = []
+        # (offset in update_scheme, text, setting)
+        update_scheme_scripts = []
+        # extra_shell_script is agent.extra_docker_shell_script joined with " ; ", and a trailing " ; "
+        admin_extra_shell_script = extra_shell_script or ""
+        if admin_extra_shell_script.endswith(" ; "):
+            admin_extra_shell_script = admin_extra_shell_script[:-len(" ; ")]
+        admin_bash_script = bash_script
+
         if not standalone_mode and not self._bootstrap:
             if not bash_script:
                 # Find the highest python version installed, or install from apt-get
@@ -6228,17 +6402,33 @@ class Worker(ServiceCommandSection):
             # make sure that if we do not have $LOCAL_PYTHON defined, we set it to python3
             # notice that if $LOCAL_PYTHON -m pip fails, that means we might have a broken python in the path
             # so we set to default path and try to set global python
-            update_scheme += (
-                    docker_bash_script + " ; " +
-                    "[ ! -z $LOCAL_PYTHON ] || export LOCAL_PYTHON={python} ; " +
-                    "$LOCAL_PYTHON -m pip --version > /dev/null || export LOCAL_PYTHON=$(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin command -v python3) ; " +
-                    "$LOCAL_PYTHON -m pip install -U {pip_version} ; " +
-                    "$LOCAL_PYTHON -m pip install -U {clearml_agent_wheel} ; ").format(
+            format_fields = dict(
                 python_single_digit=python_version.split('.')[0],
                 python=python_version, pip_version=" ".join(PackageManager.get_pip_versions(wrap='\"')),
                 clearml_agent_wheel=clearml_agent_wheel,
                 mount_ssh_ro=mount_ssh_ro, mount_ssh=mount_ssh, mount_git_ro=mount_git_ro,
             )
+            update_scheme += (
+                    docker_bash_script + " ; " +
+                    "[ ! -z $LOCAL_PYTHON ] || export LOCAL_PYTHON={python} ; " +
+                    "$LOCAL_PYTHON -m pip --version > /dev/null || export LOCAL_PYTHON=$(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin command -v python3) ; " +
+                    "$LOCAL_PYTHON -m pip install -U {pip_version} ; " +
+                    "$LOCAL_PYTHON -m pip install -U {clearml_agent_wheel} ; ").format(**format_fields)
+
+            # update_scheme starts with the preprocess script and the init script, each formatted on its own the same
+            # as in the whole text (" ; " between them cannot be part of a format field)
+            offset = 0
+            for script, key in ((preprocess_bash_script, "agent.docker_preprocess_bash_script"),
+                                (admin_bash_script, "agent.docker_init_bash_script")):
+                text = script if isinstance(script, str) else " ; ".join(line for line in script or [] if line)
+                if not text:
+                    continue
+                try:
+                    text = text.format(**format_fields)
+                except (KeyError, IndexError, ValueError):
+                    continue
+                update_scheme_scripts.append((offset, text, key))
+                offset += len(text) + len(" ; ")
 
         if host_git_credentials:
             for git_credentials in host_git_credentials:
@@ -6268,11 +6458,19 @@ class Worker(ServiceCommandSection):
                 preprocess_bash_script_str = "\n".join([line for line in preprocess_bash_script if line]) \
                     if not isinstance(preprocess_bash_script, str) else preprocess_bash_script
 
-                base_cmd += ["-e", "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64={}".format(
-                    base64.b64encode(preprocess_bash_script_str.encode('ascii')).decode('ascii'))]
+                preprocess_bash_script_base64 = base64.b64encode(
+                    preprocess_bash_script_str.encode('ascii')).decode('ascii')
+                base_cmd += ["-e", "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64={}".format(preprocess_bash_script_base64)]
+                self._docker_cmd_scripts.append((
+                    len(base_cmd) - 1, len("CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64="), preprocess_bash_script_base64,
+                    "agent.docker_preprocess_bash_script"))
 
             if extra_shell_script:
                 base_cmd += ["-e", "CLEARML_PRE_CUSTOM_CMD={}".format(extra_shell_script)]
+                if admin_extra_shell_script:
+                    self._docker_cmd_scripts.append((
+                        len(base_cmd) - 1, len("CLEARML_PRE_CUSTOM_CMD="), admin_extra_shell_script,
+                        "agent.extra_docker_shell_script"))
 
             if clearml_agent_wheel:
                 base_cmd += ["-e", "CLEARML_AGENT_VERSION={}".format(clearml_agent_wheel)]
@@ -6305,6 +6503,11 @@ class Worker(ServiceCommandSection):
                 "NVIDIA_VISIBLE_DEVICES={nv_visible} $LOCAL_PYTHON -u -m clearml_agent ".format(
                     nv_visible=dockers_nvidia_visible_devices, python=python_version)
              ]
+            if admin_extra_shell_script:
+                update_scheme_scripts.append(
+                    (len(update_scheme), admin_extra_shell_script, "agent.extra_docker_shell_script"))
+            self._docker_cmd_scripts += [
+                (len(base_cmd) - 1, offset, text, key) for offset, text, key in update_scheme_scripts]
 
         return base_cmd
 
@@ -6316,7 +6519,7 @@ class Worker(ServiceCommandSection):
                 self.gid = 0
 
             def call_subprocess(self, func, censor_password=False, *args, **kwargs):
-                self._log.debug("running: %s: %s", func.__name__, list(self))
+                self._log.debug("running: %s: %s", func.__name__, mask_credentials(output=str(list(self))))
                 with self.normalize_exception(censor_password):
                     return func(list(self), *args, preexec_fn=self._change_uid, **kwargs)
 
