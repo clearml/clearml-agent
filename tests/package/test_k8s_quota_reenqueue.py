@@ -57,6 +57,7 @@ def _make_glue(task_status="queued", ok=True):
     glue.k8s_pending_queue_id = PENDING_QUEUE
     glue.ignore_kubectl_errors_re = None
     glue._reenqueued_tasks_msgs = {}
+    glue._launch_failures = {}
     glue._session = mock.Mock()
     glue._session.send_request.side_effect = lambda service, action, **_: (
         _Response(data={"tasks": [{"status": task_status}]}) if action == "get_all" else _Response(ok=ok)

@@ -45,6 +45,7 @@ from clearml_agent.glue.definitions import (
     ENV_KUBECTL_IGNORE_ERROR,
     ENV_DEFAULT_SCHEDULER_QUEUE_TAGS,
     ENV_COMPLETED_POD_DELETION_DELAY_MINUTES,
+    ENV_MAX_LAUNCH_ATTEMPTS,
 )
 from .._vendor import pyyaml as yaml
 
@@ -237,6 +238,12 @@ class K8sIntegration(Worker):
 
         # Last re-enqueue reason logged to each task that is waiting to be launched (see _report_reenqueued_task)
         self._reenqueued_tasks_msgs = {}  # type: Dict[str, str]
+        # Task that can be re-enqueued if launching it fails (see run_tasks_loop): set by run_one_task when it starts
+        # and cleared right before it applies the task's resources. A run_one_task that never sets it (e.g. a
+        # subclass with its own) gets failures raised as before, rather than re-enqueued and possibly run twice
+        self._reenqueue_on_failure_task_id = None  # type: Optional[str]
+        # Failed launch attempts of each task (see ENV_MAX_LAUNCH_ATTEMPTS)
+        self._launch_failures = {}  # type: Dict[str, int]
 
     @property
     def agent_label(self):
@@ -497,6 +504,8 @@ class K8sIntegration(Worker):
         ]
 
     def run_one_task(self, queue: Text, task_id: Text, worker_args=None, task_session=None, **_):
+        # Nothing is created for the task until it is applied below: a failure until then re-enqueues it
+        self._reenqueue_on_failure_task_id = task_id
         print('Pulling task {} launching on kubernetes cluster'.format(task_id))
         session = task_session or self._session
         task_data = session.get(service="tasks", action="get_all", version="2.13", id=[task_id])['tasks'][0]
@@ -546,7 +555,8 @@ class K8sIntegration(Worker):
             except Exception as e:
                 self.log.error("ERROR: Could not push back task [{}] to k8s pending queue {} [{}], error: {}".format(
                     task_id, self.k8s_pending_queue_name, self.k8s_pending_queue_id, e))
-                return
+                # the task was already pulled from its queue: re-enqueued by run_tasks_loop, not left in no queue
+                raise
 
         container = get_task_container(session, task_id)
         if not container.get('image'):
@@ -678,6 +688,8 @@ class K8sIntegration(Worker):
 
         pod_name = self.pod_name_prefix + str(task_id)
 
+        # From here on resources may be created for the task, an unexpected failure must not re-enqueue it
+        self._reenqueue_on_failure_task_id = None
         self.apply_template_and_handle_result(
             pod_name=pod_name,
             clearml_conf_create_script=clearml_conf_create_script,
@@ -1518,26 +1530,51 @@ class K8sIntegration(Worker):
 
                     if task_id not in self._reenqueued_tasks_msgs:
                         # a task waiting to be launched is pulled again on every retry, it was already logged
-                        events_service.send_log_events(
-                            self.worker_id,
-                            task_id=task_id,
-                            lines="task {} pulled from {} by worker {}".format(
-                                task_id, queue, self.worker_id
-                            ),
-                            level="INFO",
-                            session=task_session,
-                        )
+                        # noinspection PyBroadException
+                        try:
+                            events_service.send_log_events(
+                                self.worker_id,
+                                task_id=task_id,
+                                lines="task {} pulled from {} by worker {}".format(
+                                    task_id, queue, self.worker_id
+                                ),
+                                level="INFO",
+                                session=task_session,
+                            )
+                        except Exception as ex:
+                            # Best effort: the task is no longer in its queue, failing here would lose it (e.g. the
+                            # server rate-limits the POST with a 429, which is not retried like GET requests are)
+                            self.log.warning("Failed logging to task {} that it was pulled: {}".format(task_id, ex))
 
                     self.report_monitor(ResourceMonitor.StatusReport(queues=queues, queue=queue, task=task_id))
+                    self._reenqueue_on_failure_task_id = None
+                    reenqueue_reason = None
+                    # a launch failure re-enqueues the task with strict priority, as ReenqueueTaskException does
+                    strict_priority = True
                     try:
                         self.run_one_task(queue, task_id, worker_params, task_session)
                     except ReenqueueTaskException as ex:
+                        reenqueue_reason = str(ex)
+                        strict_priority = ex.strict_priority
+                    except Exception as ex:
+                        if self._reenqueue_on_failure_task_id != task_id:
+                            # resources may already exist for the task, re-enqueueing it could run it twice
+                            raise
+                        # The task was pulled from its queue but nothing was created for it yet: put it back instead
+                        # of losing it (left queued in no queue) when e.g. an API call fails
+                        reenqueue_reason = self._handle_launch_failure(task_id, ex)
+                        if reenqueue_reason is None:
+                            # failed after too many attempts: go on with the other tasks
+                            self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
+                            break
+                    if reenqueue_reason is not None:
                         if self._re_enqueue_task(queue=queue, task_id=task_id):
-                            self._report_reenqueued_task(task_id, str(ex))
+                            self._report_reenqueued_task(task_id, reenqueue_reason)
                         else:
                             self._reenqueued_tasks_msgs.pop(task_id, None)
+                            self._launch_failures.pop(task_id, None)
                         self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
-                        if not ex.strict_priority:
+                        if not strict_priority:
                             # Go on with the lower priority queues. The task is pulled again on the next pass, which
                             # starts right away if one of them launches a task, or after the polling interval
                             continue
@@ -1547,6 +1584,7 @@ class K8sIntegration(Worker):
                         sleep(self._polling_interval)
                         break
                     self._reenqueued_tasks_msgs.pop(task_id, None)
+                    self._launch_failures.pop(task_id, None)
                     self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
                     break
             else:
@@ -1599,6 +1637,70 @@ class K8sIntegration(Worker):
         self._reenqueued_tasks_msgs[task_id] = msg
         # also prints it
         self.send_logs(task_id, [msg + "\n"])
+
+    def _handle_launch_failure(self, task_id, ex) -> Optional[str]:
+        """
+        Count a failed attempt at launching a task before any resource was created for it.
+        Returns the reason to re-enqueue it with, or None once it was failed after too many attempts.
+        """
+        error = str(ex)
+        if len(error) > 500:
+            # e.g. an APIError carrying the HTML page of a proxy
+            error = error[:500] + "..."
+        if not error.startswith(type(ex).__name__ + ":"):
+            # e.g. str(APIError) already starts with "APIError:"
+            error = "{}: {}".format(type(ex).__name__, error)
+
+        if len(self._launch_failures) > 1000:
+            # forget tasks that were dequeued or launched elsewhere
+            self._launch_failures.clear()
+        attempts = self._launch_failures.get(task_id, 0) + 1
+        self._launch_failures[task_id] = attempts
+        max_attempts = ENV_MAX_LAUNCH_ATTEMPTS.get()
+        attempts_desc = "{}/{}".format(attempts, max_attempts) if max_attempts > 0 else str(attempts)
+
+        if attempts == 1:
+            # the traceback once, the task is retried every polling cycle
+            self.log.exception("Failed launching task {} (attempt {})".format(task_id, attempts_desc))
+        else:
+            self.log.warning("Failed launching task {} (attempt {}): {}".format(task_id, attempts_desc, error))
+
+        if 0 < max_attempts <= attempts:
+            self._fail_task_after_launch_attempts(task_id, attempts, error)
+            return None
+        return "Failed launching the task ({}). Will retry.".format(error)
+
+    def _fail_task_after_launch_attempts(self, task_id, attempts, error):
+        self._launch_failures.pop(task_id, None)
+        self._reenqueued_tasks_msgs.pop(task_id, None)
+        # the task may have been pushed into the k8s pending queue before failing
+        self._remove_from_pending_queue(task_id)
+
+        status = self._get_task_status(task_id)
+        if status and status != "queued":
+            # e.g. aborted or dequeued by a user meanwhile: leave it as is
+            print("Task {} is {}, not setting it to failed".format(task_id, status))
+            return
+
+        msg = "ERROR: Failed launching the task {} times ({} env var), last error: {}".format(
+            attempts, ENV_MAX_LAUNCH_ATTEMPTS.key, error
+        )
+        self.log.error(msg)
+        self.send_logs(task_id, [msg + "\n"])
+        try:
+            self._session.get(
+                service='tasks',
+                action='failed',
+                json={
+                    "task": task_id,
+                    "force": True,
+                    "status_reason": "failed launching the task",
+                    "status_message": error,
+                },
+                method=Request.def_method,
+            )
+        except Exception as ex:
+            self.log.warning('Failed setting task {} to status "failed": {}'.format(task_id, ex))
 
     def _get_task_status(self, task_id) -> Optional[str]:
         # noinspection PyBroadException

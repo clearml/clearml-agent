@@ -34,6 +34,13 @@ ENV_DEFAULT_SCHEDULER_QUEUE_TAGS = EnvEntry(
     "K8S_GLUE_DEFAULT_SCHEDULER_QUEUE_TAGS", default=["k8s-glue"], converter=shlex.split
 )
 
+ENV_MAX_LAUNCH_ATTEMPTS = EnvEntry("K8S_GLUE_MAX_LAUNCH_ATTEMPTS", default=5, converter=int)
+"""
+Attempts at launching a task that keeps failing before any resource is created for it (e.g. an API error), once per
+polling cycle (CLEARML_AGENT_QUEUE_POLL_FREQ_SEC): the task is re-enqueued until then, and set to failed with the
+last error afterwards. 0 means no limit. Waiting for a ResourceQuota is not counted.
+"""
+
 ENV_COMPLETED_POD_DELETION_DELAY_MINUTES = EnvEntry(
     "K8S_GLUE_COMPLETED_POD_DELETION_DELAY_MINUTES", default=0, converter=float
 )
