@@ -2577,6 +2577,8 @@ class Worker(ServiceCommandSection):
                 api = config_data.get("api")
                 if api:
                     api.pop("credentials", None)
+            if clean_api_credentials or not (self._session.access_key and self._session.secret_key):
+                self._set_task_token_expiration_threshold(config_data=config_data)
 
             new_content = six.text_type(json.dumps(config_data, cls=HOCONEncoder, indent=4))
             # Overwrite file only if the content is different, because we are mounting the same file  into
@@ -2586,6 +2588,34 @@ class Worker(ServiceCommandSection):
         except Exception:
             return False
         return True
+
+    def _set_task_token_expiration_threshold(self, config_data):
+        # The task runs on a token (CLEARML_AUTH_TOKEN) with no key/secret. Its SDK renews the token only on an
+        # API call made less than `api.auth.token_expiration_threshold_sec` before the token expires (1 hour at
+        # least), and an expired token can't be renewed. A task that pauses between API calls for longer than
+        # that (an app that runs once a day) fails once its first token expires. Renewing during the last 90%
+        # of the token's lifetime lets it survive pauses of up to that long, at one renewal per 10% of the
+        # lifetime. The task's first token is requested like the agent's own, so they have the same lifetime;
+        # a lifetime the task's SDK requests for its renewed tokens caps it, so a renewed token never starts
+        # inside the window (that would make the SDK log in again on every call).
+        # SDKs older than 1.17.0 renew an env token through the login cookie only, which a secure cookie over
+        # plain HTTP doesn't carry; those fail at the first renewal, sooner with a larger window.
+        auth = (config_data.get("api") or {}).get("auth") or {}
+        try:
+            claims = self._session.get_decoded_token(self._session.token)
+            lifetimes = [int(claims["exp"]) - int(claims["iat"])]
+            lifetimes += [
+                int(auth[key]) for key in ("request_token_expiration_sec", "req_token_expiration_sec") if auth.get(key)
+            ]
+            threshold = int(min(lifetimes) * 0.9)
+        except Exception:
+            return
+        try:
+            configured = int(auth.get("token_expiration_threshold_sec") or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        if threshold > configured:
+            config_data.setdefault("api", {}).setdefault("auth", {})["token_expiration_threshold_sec"] = threshold
 
     def _log_command_output(
         self,
