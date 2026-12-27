@@ -24,7 +24,7 @@ from functools import partial
 from os.path import basename
 from tempfile import mkdtemp, NamedTemporaryFile
 from threading import Thread
-from time import sleep, time
+from time import gmtime, sleep, strftime, time
 from typing import Text, Optional, Any, Tuple, List, Dict, Mapping, Union
 
 from .._vendor import attr
@@ -1050,6 +1050,10 @@ class Worker(ServiceCommandSection):
         self._suppress_cr = self._session.config.get("agent.suppress_carriage_return", True)
         self._host_ssh_cache = None
         self._truncate_task_output_files = bool(self._session.config.get("agent.truncate_task_output_files", False))
+        self._task_output_file_max_size = self._get_task_output_file_max_size()
+        # (process, stdout path, its truncation state) of services handed over to the agent inside their
+        # container
+        self._service_outputs = []
         self._use_podman = False
 
         # True - supported
@@ -1629,6 +1633,8 @@ class Worker(ServiceCommandSection):
             while True:
                 queue_tags = None
                 runtime_props = None
+
+                self._trim_service_outputs()
 
                 if max_num_instances and max_num_instances > 0:
                     # make sure we do not have too many instances to run
@@ -2595,13 +2601,15 @@ class Worker(ServiceCommandSection):
     ):
         # type: (...) -> Tuple[Optional[int], Optional[TaskStopReason]]
         def _print_file(file_path, prev_pos=0):
-            mode = "rb+" if self._truncate_task_output_files else "rb"
+            mode = "rb+" if self._truncate_task_output_files or self._task_output_file_max_size else "rb"
             # noinspection PyBroadException
             try:
                 with open(file_path, mode) as f:
                     f.seek(prev_pos)
                     binary_text = f.read()
                     pos = f.tell()
+                    # the marker this read may hold, before a truncate below writes the next one
+                    marker = truncations[file_path]["marker"]
                     if self._truncate_task_output_files:
                         # buffered - read everything and truncate
                         # noinspection PyBroadException
@@ -2614,8 +2622,22 @@ class Worker(ServiceCommandSection):
                         except Exception:
                             pass
                         pos = 0
+                    elif 0 < self._task_output_file_max_size <= pos - len(marker):
+                        # noinspection PyBroadException
+                        try:
+                            if self._truncate_output_file(f.fileno(), pos, truncations[file_path]):
+                                pos = 0
+                        except Exception:
+                            pass
             except Exception:
                 return [], prev_pos
+
+            if not prev_pos:
+                # the truncation marker is for whoever opens the file, the backend log has everything
+                if marker:
+                    binary_text = binary_text.replace(marker, b'', 1)
+                # a writer without O_APPEND keeps its offset after a truncate and fills the gap with NULs
+                binary_text = binary_text.lstrip(b'\x00')
 
             # skip the previously printed lines,
             blines = binary_text.split(b'\n') if binary_text else []
@@ -2635,6 +2657,10 @@ class Worker(ServiceCommandSection):
             stderr = open(stderr_path, "at")
         else:
             stderr = stdout
+        truncations = {
+            path: {"writer": writer, "bytes": 0, "first": None, "marker": b""}
+            for path, writer in ((stdout_path, stdout), (stderr_path, stderr))
+        }
         stdout_line_count, stdout_pos_count, stdout_last_lines = 0, 0, []
         stderr_line_count, stderr_pos_count, stderr_last_lines = 0, 0, []
         lines_buffer = defaultdict(list)
@@ -2757,6 +2783,8 @@ class Worker(ServiceCommandSection):
         # if running in services mode, keep the file open
         # in case the docker was so quick it started and finished, check the stop reason
         if self._services_mode and service_mode_internal_agent_started and stop_reason == 'Service started':
+            # the process keeps writing to stdout_path, nothing reads it from now on
+            self._service_outputs.append((process, stdout_path, truncations[stdout_path]))
             return None, None
 
         # full cleanup (just in case)
@@ -2781,9 +2809,81 @@ class Worker(ServiceCommandSection):
         # now we delete the temp files
         safe_remove_file(stdout_path)
         if stderr_path:
-            safe_remove_file(stdout_path)
+            safe_remove_file(stderr_path)
 
         return status, stop_reason
+
+    def _trim_service_outputs(self):
+        """
+        Keep the stdout files of handed-over services from filling the disk: the agent inside the container
+        already sends that output, so the copy is truncated once it passes the size cap, and removed when
+        the process ends.
+        """
+        running = []
+        for process, stdout_path, truncation in self._service_outputs:
+            stdout = truncation["writer"]
+            if process.poll() is not None:
+                stdout.close()
+                safe_remove_file(stdout_path)
+                continue
+            running.append((process, stdout_path, truncation))
+            # noinspection PyBroadException
+            try:
+                size = os.fstat(stdout.fileno()).st_size
+                if 0 < self._task_output_file_max_size <= size - len(truncation["marker"]):
+                    self._truncate_output_file(stdout.fileno(), size, truncation)
+            except Exception:
+                pass
+        self._service_outputs = running
+
+    @staticmethod
+    def _truncate_output_file(fd, size, truncation):
+        # type: (int, int, dict) -> bool
+        """
+        Truncate a task's stdout capture file through ``fd`` if it is still ``size`` bytes long (everything in
+        it was handled, including the previous marker), and start it with a line telling how much output was
+        removed from it so far, and when. ``truncation`` holds the open writer file and the running totals.
+        Return True if the file was truncated; raises only if the fstat or the truncate fails.
+        """
+        removed = truncation["bytes"] + size - len(truncation["marker"])
+        now = strftime("%Y-%m-%d %H:%M:%S UTC", gmtime())
+        first = truncation["first"] or now
+        marker = (
+            "[clearml-agent] {:.1f} MB of earlier output removed from this file (first at {}, last at {}); "
+            "the full output is in the task's console log\n"
+        ).format(removed / (1024.0 * 1024.0), first, now).encode()
+
+        # the writer appends (O_APPEND), so its next write lands at offset 0
+        # ponytail: a write between the fstat and the truncate is lost; closing that gap needs the writer's
+        # cooperation (a pipe instead of a file)
+        if os.fstat(fd).st_size != size:
+            return False
+        os.ftruncate(fd, 0)
+        truncation.update(bytes=removed, first=first, marker=b"")
+        # through the writer's O_APPEND descriptor: a write at offset 0 could overwrite output that raced in
+        # after the truncate
+        # noinspection PyBroadException
+        try:
+            if os.write(truncation["writer"].fileno(), marker) == len(marker):
+                truncation["marker"] = marker
+        except Exception:
+            pass
+        return True
+
+    def _get_task_output_file_max_size(self):
+        # type: () -> int
+        """
+        Size cap (bytes) of a task's stdout capture file, 0 for no cap. Windows has no kernel-level append
+        mode, so a child writing to a truncated file would refill it with NULs: no cap there.
+        """
+        if is_windows_platform():
+            return 0
+        value = self._session.config.get("agent.task_output_file_max_size_mb", 100)
+        try:
+            return max(0, int(float(value or 0) * 1024 * 1024))
+        except (TypeError, ValueError, OverflowError):
+            self.log.warning("Invalid agent.task_output_file_max_size_mb value %r, using 100", value)
+            return 100 * 1024 * 1024
 
     def _check_if_internal_agent_started(self, printed_lines, service_mode_internal_agent_started, task_id):
         log_start_msg = self._task_logging_start_message.format(task_id)
