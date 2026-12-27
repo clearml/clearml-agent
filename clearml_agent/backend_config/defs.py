@@ -50,6 +50,13 @@ in a container gets its environment from the task (its docker arguments, its own
 the owner's token it loads the owner's vaults. A task must not be able to turn these off for itself.
 """
 
+ADDITIVE_MASKING_KEYS = ("agent.hide_secrets_extra_patterns", "agent.hide_all_values")
+"""
+Masking settings the generic CLEARML_AGENT__... environment variables do not set, for the same reason. The
+configuration file sets them, and the vaults and the CLEARML_AGENT_HIDE_SECRETS_EXTRA_PATTERNS and
+CLEARML_AGENT_HIDE_ALL_VALUES environment variables can only add to them (Session.apply_secret_masking_config).
+"""
+
 
 class Environment(object):
     """ Supported environment names """

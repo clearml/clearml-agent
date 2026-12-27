@@ -46,6 +46,8 @@ def _make_glue():
     glue._launch_failures = {}
     glue._session = mock.Mock()
     glue._session.config = {"agent.reload_config": False}
+    # a session that loaded no vaults, as the agent's own session
+    glue._session.pre_vault_config = None
     glue._polling_interval = 0
     glue.worker_id = "worker"
     glue.namespace = "ns"

@@ -313,7 +313,10 @@ class Session(TokenManager):
                 vaults = res.json().get("data", {}).get("vaults", [])
                 data = list(filter(None, map(parse, vaults)))
                 if data:
-                    self.pre_vault_config = self.config.copy()
+                    # the configuration without vaults, from the first load: a later one (the template resolver's
+                    # ${CLEARML_USER_VAULTS...}) would take the vaults the first merged in for the configuration's
+                    if self.pre_vault_config is None:
+                        self.pre_vault_config = self.config.copy()
                     self.config.set_overrides(*data)
                     return True
             elif res.status_code != 404:

@@ -171,8 +171,16 @@ from clearml_agent.helper.resource_monitor import ResourceMonitor
 from clearml_agent.helper.runtime_verification import check_runtime, print_uptime_properties
 from clearml_agent.helper.singleton import Singleton
 from clearml_agent.helper.docker_args import (
-    MASKED_CREDENTIAL, DockerArgsSanitizer, DockerArgsTemplateResolver, is_credential_name, literal_secrets_re,
+    MASKED_CREDENTIAL,
+    DockerArgsSanitizer,
+    DockerArgsTemplateResolver,
+    is_credential_name,
+    is_extra_secret_name,
+    literal_secrets_re,
     sanitize_secrets_in_text,
+    secret_masking_config,
+    secret_masking_env,
+    secret_masking_settings,
 )
 from clearml_agent.helper.repo import mask_credentials
 from clearml_agent.backend_config.defs import CONFIG_FILE_ONLY_KEYS
@@ -582,7 +590,8 @@ def set_task_container(
     # they hold credentials (agent.default_docker.arguments, a matched rule's setup script) is not saved, whatever
     # agent.hide_docker_command_env_vars.enabled says. A task left without a container runs with the same defaults
     # again. dont_hide_keys comes from the agent's own session (DockerArgsSanitizer.get_dont_hide_keys), not from
-    # `session`, which may be a task session holding the task owner's vaults.
+    # `session`, which may be a task session holding the task owner's vaults. With agent.hide_all_values on, a
+    # container with any value the printouts mask is not saved: the task's viewers would read what the log hides.
     # The arguments are checked word by word: an argument holding several (e.g. "-e NAME=value --ipc=host") would
     # hide its `-e NAME=value` from the check by name
     container = dict(
@@ -591,8 +600,21 @@ def set_task_container(
     shown_container = DockerArgsSanitizer.sanitize_container(
         session=session, container=container, dont_hide_keys=dont_hide_keys)
     if shown_container != container:
-        print("INFO: Not saving the container on Task {}: its arguments or setup script look like they hold "
-              "credentials, arguments: {}".format(task_id, shown_container["arguments"]))
+        if not secret_masking_settings()[1]:
+            print("INFO: Not saving the container on Task {}: its arguments or setup script look like they hold "
+                  "credentials, arguments: {}".format(task_id, shown_container["arguments"]))
+        else:
+            print("INFO: Not saving the container on Task {}: agent.hide_all_values is on (or an "
+                  "agent.hide_secrets_extra_patterns pattern is invalid), and the printouts mask values in its "
+                  "{}{}".format(
+                      task_id,
+                      " and ".join(
+                          name for key, name in (("arguments", "arguments"), ("setup_shell_script", "setup script"))
+                          if shown_container[key] != container[key]
+                      ),
+                      ": {}".format(shown_container["arguments"])
+                      if shown_container["arguments"] != container["arguments"] else "",
+                  ))
         return False
 
     if session.check_min_api_version("2.13"):
@@ -1508,6 +1530,8 @@ class Worker(ServiceCommandSection):
             env = os.environ.copy()
             if self._impersonate_as_task_owner:
                 env[ENV_AGENT_AUTH_TOKEN.vars[0]] = task_session.token
+            # the agent running the task in venv mode masks its own printouts the same way (docker mode: -e)
+            env.update(secret_masking_env())
             if self._worker_tags:
                 env[ENV_WORKER_TAGS.vars[0]] = " ".join(shlex.quote(t) for t in self._worker_tags)
 
@@ -2238,6 +2262,7 @@ class Worker(ServiceCommandSection):
             self.log("Failed reloading config file")
             self.log_traceback(ex)
         else:
+            self._session.apply_secret_masking_config()
             if reloaded:
                 self.log(
                     'Config file change detected, reloading and updating "{.temp_config_path}"'.format(
@@ -2634,6 +2659,9 @@ class Worker(ServiceCommandSection):
             if isinstance(agent, dict):
                 for key in CONFIG_FILE_ONLY_KEYS:
                     agent[key.partition(".")[2]] = get_config_file_switch(session=self._session, key=key)
+                # and masks at least what this agent masks (its configuration, vaults and environment)
+                for key, value in secret_masking_config().items():
+                    agent[key.partition(".")[2]] = value
             if clean_api_credentials or not (self._session.access_key and self._session.secret_key):
                 self._set_task_token_expiration_threshold(config_data=config_data)
 
@@ -3025,14 +3053,16 @@ class Worker(ServiceCommandSection):
         masked only by values known to be credentials, so ordinary output stays readable (a path, a model name,
         `max_tokens = 100`; the printouts mask those formats too, a false positive costs less there):
         - a value given under a credential's name (is_credential_name, or a name hidden whatever it looks like:
-          extra_keys, the agent's own credentials) in the configuration, the docker arguments, docker_command (the
-          task's container arguments and setup script included) or the vault environment (secret_env), unless the
-          name is one of dont_hide_keys. The configuration with the session's vaults and without them: a vault of
-          the task's owner can drop a value of the agent's configuration file, not unmask it
+          extra_keys, the agent's own credentials, a name agent.hide_secrets_extra_patterns matches) in the
+          configuration, the docker arguments, docker_command (the task's container arguments and setup script
+          included) or the vault environment (secret_env), unless the name is one of dont_hide_keys (which do not
+          apply to extra_keys and the extra patterns). The configuration with the session's vaults and without them:
+          a vault of the task's owner can drop a value of the agent's configuration file, not unmask it
         - a value whose format alone tells it is a credential (a URL password, a login -p password, a netrc
           password, text piped into --password-stdin...)
         - known_values, such as the token the task runs with
         - with agent.hide_docker_scripts on, the docker setup scripts in docker_command, whole
+        The values agent.hide_all_values hides in the printouts are not masked here: they are any value.
         Nothing is masked when agent.mask_task_output is false.
         """
         if not get_config_file_switch(session=self._session, key="agent.mask_task_output"):
@@ -3059,11 +3089,18 @@ class Worker(ServiceCommandSection):
             session=self._session, environment=self.is_daemon) - set(secret_env or ())
         values = {
             str(value) for name, value in found
-            if name is None or name in credential_names or
+            if name is None or name in credential_names or is_extra_secret_name(name=str(name)) or
             (name not in dont_hide_keys and is_credential_name(name=str(name)))
         }
+        # the extra patterns are names, not values, also where the docker command passes them to the agent in the
+        # container (secret_masking_env, in a variable whose name looks secret): masked in the task's output, a
+        # pattern would hide every name it matches
+        values.difference_update([regex.pattern for regex in secret_masking_settings()[0]])
+        values.difference_update(secret_masking_env().values())
         values.update(str(value) for value in known_values if value)
-        if docker_command and get_config_file_switch(session=self._session, key="agent.hide_docker_scripts"):
+        # the scripts the printouts hide: with hide_docker_scripts, or hide_all_values whatever that says
+        if docker_command and (get_config_file_switch(session=self._session, key="agent.hide_docker_scripts") or
+                               secret_masking_settings()[1]):
             values.update(self._docker_scripts_in_container(docker_command=docker_command))
         # ponytail: one alternation of all the values, about 20us per 1KB line with 20 values and 600us with 150; a
         # `value in line` precheck before the substitution is 5-20 times faster if that ever slows the log forwarding
@@ -3094,14 +3131,15 @@ class Worker(ServiceCommandSection):
         # type: (List[str], Optional[List[str]]) -> List[str]
         """
         A copy of docker_command to print, with the agent admin's setup scripts (DOCKER_SCRIPT_KEYS) replaced by
-        a placeholder naming their setting, unless agent.hide_docker_scripts is false. docker_command itself runs
-        with the scripts.
+        a placeholder naming their setting, unless agent.hide_docker_scripts is false and agent.hide_all_values is off.
+        docker_command itself runs with the scripts.
 
         :param built_command: docker_command as _get_docker_cmd built it, before template resolution (which can
             rewrite a script, `${CLEARML_TASK.id}`, `$$`): an item whose script is no longer where it was built is
             printed as it was built
         """
-        if not get_config_file_switch(session=self._session, key="agent.hide_docker_scripts"):
+        if not get_config_file_switch(session=self._session, key="agent.hide_docker_scripts") \
+                and not secret_masking_settings()[1]:
             return docker_command
         shown = list(docker_command)
         # from the last position back, so a replacement does not move the positions still to replace
@@ -3196,6 +3234,9 @@ class Worker(ServiceCommandSection):
                     print("Environment variables set from configuration: {}".format(keys))
             except Exception as ex:
                 print("Error: failed applying environment from configuration: {}".format(ex))
+
+        # the vaults (and their environment section) may set the masking options
+        session.apply_secret_masking_config()
 
         default = config.get("agent.apply_files", default=False)
         if ENV_ENABLE_FILES_CONFIG_SECTION.get(default=default):
@@ -6083,8 +6124,12 @@ class Worker(ServiceCommandSection):
             return []
 
         try:
-            task_session.load_vaults()
-            vault_config = task_session.config.resolve_override_configs() or {}
+            # on a copy: the task session keeps the agent's configuration. The owner's vault would replace the agent's
+            # extra_keys, which decide whether a container is saved on the task (set_task_container)
+            vault_session = copy(task_session)
+            vault_session.config = deepcopy(task_session.config)
+            vault_session.load_vaults()
+            vault_config = vault_session.config.resolve_override_configs() or {}
         except Exception as ex:
             self.log.warning("Failed loading vaults for docker env injection: {}".format(ex))
             return []
@@ -6322,6 +6367,10 @@ class Worker(ServiceCommandSection):
         skip_pip_venv_install = ENV_AGENT_SKIP_PIP_VENV_INSTALL.get()
         if skip_pip_venv_install:
             base_cmd += ['-e', '{}={}'.format(ENV_AGENT_SKIP_PIP_VENV_INSTALL.vars[0], skip_pip_venv_install)]
+
+        # the agent in the container masks its own printouts the same way
+        for env_name, env_value in secret_masking_env().items():
+            base_cmd += ['-e', '{}={}'.format(env_name, env_value)]
 
         if self._services_mode:
             base_cmd += ['-e', 'CLEARML_AGENT_SERVICE_TASK=1']

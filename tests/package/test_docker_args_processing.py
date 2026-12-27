@@ -321,6 +321,24 @@ def test_sanitize_docker_command_hides_secret_looking_env_vars():
     ]
 
 
+def test_sanitize_docker_command_with_a_malformed_url():
+    class Session:
+        pre_vault_config = None
+
+        class config:
+            @staticmethod
+            def get(key, default=None):
+                return default if key != "agent.hide_docker_command_env_vars.enabled" else True
+
+    # urlparse raises ValueError on an unclosed IPv6 host, the password (or the user standing for a token) is still
+    # masked
+    cmd = ["--env=PROXY=http://user@[fe80::1", "-ePROXY=http://u:pw@[fe80::1", "-e", "PROXY=http://user@[fe80::1"]
+    assert DockerArgsSanitizer.sanitize_docker_command(session=Session, docker_command=cmd) == [
+        "--env=PROXY=http://********@[fe80::1", "-ePROXY=http://u:********@[fe80::1",
+        "-e", "PROXY=http://********@[fe80::1",
+    ]
+
+
 def test_sanitize_secrets_in_text():
     conf = 'agent.extra_docker_arguments: ["-e", "NGC_API_KEY=nvapi-x", "-e", "MODE=1"]\nexport DB_PASSWORD=p ; ls'
     assert sanitize_secrets_in_text(conf) == (

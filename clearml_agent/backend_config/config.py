@@ -28,6 +28,7 @@ from .defs import (
     LOCAL_CONFIG_FILE_OVERRIDE_VAR,
     ENV_CONFIG_PATH_OVERRIDE_VAR,
     CONFIG_FILE_ONLY_KEYS,
+    ADDITIVE_MASKING_KEYS,
 )
 from .defs import is_config_file
 from .entry import Entry, NotSet
@@ -318,12 +319,19 @@ class Config(object):
                     result, ConfigFactory.parse_string("{}: {}".format(path, os.environ[key]))
                 )
 
-        # the settings only the configuration file sets (CONFIG_FILE_ONLY_KEYS) are not taken from here, also when given
-        # inside a section (CLEARML_AGENT__AGENT={...})
-        for key in CONFIG_FILE_ONLY_KEYS:
-            parent, _, name = key.rpartition(".")
-            section = result.get(parent, None)
-            if isinstance(section, ConfigTree):
+        # the settings only the configuration file sets (CONFIG_FILE_ONLY_KEYS) and the masking settings other layers
+        # only add to (ADDITIVE_MASKING_KEYS) are not taken from here, also when given inside a section
+        # (CLEARML_AGENT__AGENT={...}). A value that is not a section where a section holding one of them is
+        # (CLEARML_AGENT__AGENT=null) is dropped too: merged in, it would replace the file's section, settings included
+        for key in CONFIG_FILE_ONLY_KEYS + ADDITIVE_MASKING_KEYS:
+            section = result
+            parents, name = key.split(".")[:-1], key.split(".")[-1]
+            for parent in parents:
+                if parent in section and not isinstance(section[parent], ConfigTree):
+                    section.pop(parent)
+                    break
+                section = section.get(parent, ConfigTree())
+            else:
                 section.pop(name, None)
 
         return result

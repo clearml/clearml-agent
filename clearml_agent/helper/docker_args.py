@@ -1,7 +1,7 @@
 import base64
 import re
 import shlex
-from typing import Tuple, List, TYPE_CHECKING, Optional, Iterable, Mapping, Union
+from typing import Any, Tuple, List, TYPE_CHECKING, Optional, Iterable, Mapping, Union
 from urllib.parse import urlunparse, urlparse, quote
 
 from clearml_agent.definitions import (
@@ -13,8 +13,11 @@ from clearml_agent.definitions import (
     ENV_DOCKER_IMAGE,
     ENV_DOCKER_ARGS_HIDE_ENV,
     ENV_DOCKER_ARGS_DONT_HIDE_ENV,
+    ENV_HIDE_ALL_VALUES,
+    ENV_HIDE_SECRETS_EXTRA_PATTERNS,
     ENV_FORCE_HOST_MACHINE_IP,
 )
+from clearml_agent.helper.environment.converters import strtobool
 from clearml_agent.helper.sdk_client.utilities.networking import get_private_ip
 from clearml_agent.helper.os.networking import TcpPorts
 from clearml_agent.helper.custom_template import CustomTemplate, TemplateResolver
@@ -193,6 +196,303 @@ _PRIVATE_KEY_RE = re.compile(
     r"(?P<value>(?:(?!-----)[\s\S])+?)(?:\\n|\r?\n)[ \t]*-----END (?P=label)-----"
 )
 _PRIVATE_KEY_LINE_BREAK_RE = re.compile(r"\\n|\r?\n")
+# Any assignment, flag or header: the name (group "name") is then checked against agent.hide_secrets_extra_patterns.
+# The name is the whole word before the separator (`sentry.dsn`, `customer-id`, `-eSENTRY_DSN`), so a broad pattern
+# (`.+`) can not stretch it over other text, and a match only starts where a word starts, so each scan is linear.
+# `==` and `+=` are separators too (`SECRET==x`, `SECRET+=x`), except `==` before a digit, so `pkg==1.0` stays readable.
+_ASSIGNMENT_NAME = r"(?<![A-Za-z0-9_.-])(?:-[A-Za-z0-9_])?[A-Za-z0-9_][A-Za-z0-9_.-]*"
+_ASSIGNMENT_SEPARATOR = r"(\\?\+?=(?:=(?!\d))?)(?!=\d)"
+_ANY_ASSIGNMENT_RE = re.compile(r"(?P<name>{}){}{}".format(_ASSIGNMENT_NAME, _ASSIGNMENT_SEPARATOR, _SHELL_VALUE))
+# The file-line forms of any name, whose value runs to the end of the line, the quote that ends the shell string
+# around it or a ` ; `, ` && `, ` || ` or ` | ` between commands, as for the built-in names (_LINE_VALUE): NAME = VALUE
+# with spaces or tabs on either side of the separator (group "equals"; `pkg == 1.0` stays readable) and a
+# `NAME: VALUE` header or YAML line (after `Bearer`, `Basic` or `Token`; a quoted YAML value is _ANY_QUOTED_FIELD_RE's).
+# `$NAME = x` compares a variable (`[ $mode = fast ]`), and `<hidden: agent.NAME>` is the placeholder of a hidden docker
+# script. See _mask_line_values
+_SPACED_EQUALS = r"\\?\+?=(?:=(?![ \t]*\d))?"
+_ANY_LINE_NAME_RE = re.compile(
+    r"(?i)(?<![$<])(?P<name>{0})(?:(?P<equals>[ \t]+{1}[ \t]*|{1}[ \t]+)(?!=[ \t]*\d)"
+    r"|:[ \t]+(?:(?:bearer|basic|token)[ \t]+)?)".format(_ASSIGNMENT_NAME, _SPACED_EQUALS)
+)
+_LINE_VALUE_RE = re.compile(_LINE_VALUE)
+_LINE_BARE_VALUE_RE = re.compile(_LINE_BARE_VALUE)
+# `--name value` and `--name=value`, also inside a quoted string (`ARGS='--customer-id=x'`, `"--dsn=x"`)
+_ANY_FLAG_RE = re.compile(r"((?<![^\s'\"])--(?P<name>[A-Za-z0-9_.-]+)(?<!-stdin)(?:{}|=))(?!-){}".format(
+    _SHELL_SPACE, _SHELL_VALUE
+))
+# `X-Sentry-Dsn:x`: a header of any name without a space after the colon (see _SECRET_DASHED_HEADER_RE). With
+# agent.hide_all_values only where it starts a quoted string (`-H 'X-Customer:x'`): an image tag (`my-image:1.0`, a
+# docker command word of its own) has the same form
+_ANY_DASHED_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9/-])(?=[A-Za-z0-9]*-)(?P<name>[A-Za-z0-9-]+):(?!//)(?P<value>[^\s'\"]+)"
+)
+# An option attached to the name: `-eNAME=` and `-dteNAME=` (docker), `-DNAME=` (java), `-PNAME=` (gradle). A name is
+# read both ways, so gradle's `-Pemail=x` is named email and docker's `-PeNAME=x` NAME
+_ATTACHED_OPTION_RES = (re.compile(r"^-[dtiPq]*e"), re.compile(r"^-[A-Za-z]"))
+# With agent.hide_all_values: every NAME=VALUE, including `-eNAME=VALUE`, `-DNAME=VALUE` and the last part of a
+# dotted name (`--sentry.dsn=x`), but not `pkg==1.0` and not a single-dash option (`-v=/a:/b`). A docker env option
+# glued to its NAME=VALUE (`-ite=NAME=VALUE`) is not a name: the NAME after it is
+_HIDE_ALL_ASSIGNMENT_RE = re.compile(
+    r"((?<![A-Za-z0-9_-])(?!-[dtiPq]+e=[A-Za-z_][A-Za-z0-9_]*=)(?:-[A-Za-z0-9_])?[A-Za-z0-9_][A-Za-z0-9_-]*)"
+    r"{}{}".format(_ASSIGNMENT_SEPARATOR, _SHELL_VALUE)
+)
+# and every `--name=value`, also inside a quoted string. `--name value` stays shown: whether an option takes a value is
+# not known, and the next word can be the image or a positional argument. A value that is a NAME=VALUE
+# (`--env=NAME=x`) is _HIDE_ALL_ASSIGNMENT_RE's, which keeps its name
+_HIDE_ALL_FLAG_RE = re.compile(r"((?<![^\s'\"])--[A-Za-z0-9_][A-Za-z0-9_.-]*=)(?![^\s'\"=]*=){}".format(_SHELL_VALUE))
+# A quoted JSON / YAML / dict value (`{"dsn": "x"}`, `{\"dsn\": \"x\"}`, `{'dsn': 'x'}`, `dsn: "x"`, with an escaped
+# quote inside the value as for the built-in names) and a `config set` / `configure set` setting of any name (group
+# "name"), also after options: masked if the name matches agent.hide_secrets_extra_patterns, or with
+# agent.hide_all_values. A match only starts where a word starts, and a quoted value ends at its line.
+_ANY_QUOTED_FIELD_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])((?:\\?[\"'])?)(?P<name>[A-Za-z0-9_][A-Za-z0-9_.-]*)\1[ \t]*:[ \t]*(\\?[\"'])"
+    r"(?P<value>(?:(?!\3)(?:\\.|[^\n\\]))*)\3"
+)
+# At most 8 options before `set`: a run of options can hold the next `config` word (as a value, or in `--config`), and
+# from each of them in a line of `config --a config --a ...` it would be read again to the end of the line
+_ANY_CONFIG_SET_RE = re.compile(
+    r"\bconfig(?:ure)?(?:{}){{0,8}}[ \t]+set[ \t]+(?P<name>[A-Za-z0-9_.:/@-]+){}(?P<value>{})".format(
+        _OPTION, _SHELL_SPACE, _SHELL_VALUE
+    )
+)
+
+# Set by configure_secret_masking(): at import time (environment variables only), by every Session() with its
+# configuration, and again after the vaults are applied and on a configuration reload
+_extra_secret_name_res = []  # type: List[re.Pattern]
+_hide_all_values = False
+_warned = set()
+
+
+def _warn_once(message):
+    if message not in _warned:
+        _warned.add(message)
+        print("WARNING: {}".format(message))
+
+
+def _as_bool(value, what):
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    text = str(value).strip()
+    if not text:
+        return False
+    try:
+        return bool(strtobool(val=text))
+    except ValueError:
+        # a security switch: a typo turns masking on rather than silently leaving it off
+        _warn_once(message="invalid {} value {!r}, treating it as true".format(what, value))
+        return True
+
+
+def _compile_extra_patterns(patterns):
+    """ :return: the compiled patterns, and whether any pattern is invalid or matches an empty name """
+    compiled, invalid = [], False
+    for pattern in patterns:
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+            if regex.search(""):
+                raise re.error("it matches an empty name")
+        # not only re.error: `a{4294967296}` raises OverflowError, deeply nested groups RecursionError
+        except Exception as ex:
+            _warn_once(message="ignoring secret masking pattern {!r}: {}, masking every value instead".format(
+                pattern, ex
+            ))
+            invalid = True
+            continue
+        compiled.append(regex)
+    return compiled, invalid
+
+
+def configure_secret_masking(extra_patterns=None, hide_all=False, layers=None):
+    # type: (Optional[Iterable[str]], Any, Optional[Iterable[Tuple[Any, Any]]]) -> None
+    """
+    Set the extra name patterns whose values are masked, on top of the built-in ones, and whether to mask every value
+    regardless of its name. A pattern is a regular expression searched (case-insensitive) in the name.
+    CLEARML_AGENT_HIDE_SECRETS_EXTRA_PATTERNS (whitespace-separated) adds more patterns and
+    CLEARML_AGENT_HIDE_ALL_VALUES turns hide_all on. An invalid pattern turns hide_all on too: a typo masks every
+    value rather than leaving the values it was meant to mask in clear.
+
+    :param layers: (extra_patterns, hide_all) settings of several configuration layers to add up instead (see
+        Session.apply_secret_masking_config): every layer's patterns are used, and any layer turns hide_all on
+    """
+    global _extra_secret_name_res, _hide_all_values
+    invalid = False
+    patterns, hide_all_values = [], []
+    for layer_patterns, layer_hide_all in [(extra_patterns, hide_all)] if layers is None else layers:
+        hide_all_values.append(layer_hide_all)
+        if isinstance(layer_patterns, str):
+            layer_patterns = layer_patterns.split()
+        elif layer_patterns is not None and not isinstance(layer_patterns, (list, tuple)):
+            _warn_once(message="ignoring agent.hide_secrets_extra_patterns {!r}: expected a list of strings, masking "
+                               "every value instead".format(layer_patterns))
+            layer_patterns, invalid = None, True
+        for pattern in layer_patterns or []:
+            if not isinstance(pattern, str):
+                _warn_once(message="ignoring secret masking pattern {!r}: not a string, masking every value "
+                                   "instead".format(pattern))
+                invalid = True
+            elif pattern not in patterns:
+                patterns.append(pattern)
+    patterns += [p for p in (ENV_HIDE_SECRETS_EXTRA_PATTERNS.get() or "").split() if p not in patterns]
+    _extra_secret_name_res, invalid_pattern = _compile_extra_patterns(patterns=patterns)
+    _hide_all_values = (
+        invalid
+        or invalid_pattern
+        or any(_as_bool(value=value, what="agent.hide_all_values") for value in hide_all_values)
+        or _as_bool(value=ENV_HIDE_ALL_VALUES.get(), what=ENV_HIDE_ALL_VALUES.vars[0])
+    )
+
+
+def secret_masking_settings():
+    # type: () -> Tuple[List[re.Pattern], bool]
+    """ :return: the compiled extra name patterns and the hide_all flag in effect """
+    return list(_extra_secret_name_res), _hide_all_values
+
+
+def secret_masking_env():
+    # type: () -> dict
+    """
+    Environment variables passing the masking settings in effect (configuration, vaults and environment) to the agent
+    running a task (docker container or venv subprocess). That agent adds them to the settings of its own
+    configuration, so a list or a false hide_all_values in the task owner's vault does not drop them.
+    """
+    patterns = []
+    for regex in _extra_secret_name_res:
+        if regex.pattern.split() == [regex.pattern]:
+            patterns.append(regex.pattern)
+        else:
+            _warn_once(message="secret masking pattern {!r} contains whitespace and is not passed in {}".format(
+                regex.pattern, ENV_HIDE_SECRETS_EXTRA_PATTERNS.vars[0]
+            ))
+    env = {}
+    if patterns:
+        env[ENV_HIDE_SECRETS_EXTRA_PATTERNS.vars[0]] = " ".join(patterns)
+    if _hide_all_values:
+        env[ENV_HIDE_ALL_VALUES.vars[0]] = "1"
+    return env
+
+
+def secret_masking_config():
+    # type: () -> dict
+    """
+    The masking settings in effect (configuration file, vaults, environment) that are on, as configuration values,
+    for the configuration of an agent that runs a task (a container, a k8s pod, a Slurm/PBS job): its own environment
+    and vaults come from the task and only add to the settings of its configuration file
+    """
+    config = {}
+    if _extra_secret_name_res:
+        config["agent.hide_secrets_extra_patterns"] = [regex.pattern for regex in _extra_secret_name_res]
+    if _hide_all_values:
+        config["agent.hide_all_values"] = True
+    return config
+
+
+def is_secret_name(name):
+    # type: (Any) -> bool
+    """
+    :return: True if the value of an environment variable with this name must be masked: a built-in secret name,
+        a name matching agent.hide_secrets_extra_patterns, or any name at all when agent.hide_all_values is on
+    """
+    # a name read from configuration or a pod spec may be a number
+    name = str(name) if name else ""
+    return (
+        _hide_all_values
+        or bool(_SECRET_ENV_NAME_RE.match(name))
+        or is_extra_secret_name(name=name)
+    )
+
+
+def is_extra_secret_name(name):
+    # type: (str) -> bool
+    """Whether `name` matches an agent.hide_secrets_extra_patterns pattern, a credential name the admin defined"""
+    # an attached option is not part of the name (`-eDSN` is DSN, `-Dsentry.dsn` is sentry.dsn), and names are spelled
+    # with dashes and dots (`--customer-id`, `Customer-Id:`, `sentry.dsn`) where patterns usually have underscores
+    names = {name.lstrip("-")} | {regex.sub("", name) for regex in _ATTACHED_OPTION_RES}
+    names.update([n.replace(".", "_").replace("-", "_") for n in names])
+    return any(regex.search(n) for regex in _extra_secret_name_res for n in names)
+
+
+# Real configuration nests a few names in one value (`JAVA_OPTS=-Dsentry.dsn=x`). Deeper nesting (`a=a=a=...` in text
+# a task controls) masks the rest of the value whole instead of recursing further.
+_MAX_NESTED_NAMES = 8
+
+
+def _mask_if_extra_secret(match, prefix, depth, found=None):
+    """
+    :param prefix: the matched text up to the value
+    :param depth: how many names this value is nested in
+    :param found: if given, a value masked for its name is added to it (see sanitize_secrets_in_text)
+    :return: the match with its value masked if the name matches an extra pattern, otherwise with the extra
+        patterns applied inside the value (`--env=SENTRY_DSN=x`, `JAVA_OPTS=-Dsentry.dsn=x`)
+    """
+    value = match.group(0)[len(prefix):]
+    if is_extra_secret_name(name=match.group("name")):
+        # a flag in an assignment's quoted value (`ARGS='--dsn=x'`) is masked inside the value, then seen again
+        if found is not None and value != MASKED_CREDENTIAL:
+            found.add((match.group("name"), _secret_value(text=value)))
+        return prefix + "********"
+    if depth >= _MAX_NESTED_NAMES:
+        return prefix + "********"
+    return prefix + _mask_extra_secrets(s=value, depth=depth + 1, found=found)
+
+
+def _mask_extra_secrets(s, depth=0, found=None):
+    s = _ANY_ASSIGNMENT_RE.sub(
+        lambda m: _mask_if_extra_secret(match=m, prefix=m.group("name") + m.group(2), depth=depth, found=found), s
+    )
+    return _ANY_FLAG_RE.sub(
+        lambda m: _mask_if_extra_secret(match=m, prefix=m.group(1), depth=depth, found=found), s)
+
+
+def _mask_line_values(s, hide_all, found=None):
+    """
+    Masks the value of each file-line form (_ANY_LINE_NAME_RE) whose name matches an extra pattern (reported in
+    `found` with its name), and with hide_all the value of every one (prose such as `Note: ...` included). The value
+    can hold other names: those are skipped. The names are found in one scan and only the masked values are read, so a
+    line of names that are not masked (`a = a = ...`) is not read again from each of them
+    """
+    result, end = [], 0
+    for match in _ANY_LINE_NAME_RE.finditer(s):
+        if match.start() < end:
+            continue
+        equals = match.group("equals") is not None
+        extra = is_extra_secret_name(name=match.group("name"))
+        value = (extra or hide_all) and (_LINE_VALUE_RE if equals else _LINE_BARE_VALUE_RE).match(s, match.end())
+        if not value:
+            continue
+        if extra and found is not None:
+            found.add((match.group("name"), _secret_value(text=value.group())))
+        result.append(s[end:match.end()] + MASKED_CREDENTIAL)
+        end = value.end()
+    return "".join(result) + s[end:]
+
+
+def _mask_named_value(match, hide_all, found=None):
+    """
+    :return: a _ANY_QUOTED_FIELD_RE, _ANY_CONFIG_SET_RE or _ANY_DASHED_HEADER_RE match with its value masked if its
+        name matches an extra pattern (the value is then added to `found`) or if hide_all, otherwise as is
+    """
+    if is_extra_secret_name(name=match.group("name")):
+        return _masker(found=found)(match)
+    return _masker()(match) if hide_all else match.group(0)
+
+
+def _mask_quoted_fields(s, hide_all, depth=0, found=None):
+    """
+    The _ANY_QUOTED_FIELD_RE values of `s` masked as _mask_named_value does. The value of a field that is not masked
+    can hold fields of its own (JSON in a JSON string, with escaped quotes), masked the same way up to
+    _MAX_NESTED_NAMES deep; deeper, the value is masked whole
+    """
+    def replace(match):
+        if hide_all or depth >= _MAX_NESTED_NAMES or is_extra_secret_name(name=match.group("name")):
+            return _mask_named_value(match=match, hide_all=True, found=found)
+        start, end = match.start("value") - match.start(), match.end("value") - match.start()
+        value = _mask_quoted_fields(s=match.group("value"), hide_all=hide_all, depth=depth + 1, found=found)
+        return match.group(0)[:start] + value + match.group(0)[end:]
+    return _ANY_QUOTED_FIELD_RE.sub(replace, s)
+
+
+configure_secret_masking()
+
 
 MASKED_CREDENTIAL = "********"
 
@@ -333,8 +633,8 @@ def mask_credentials(output, secrets=(), found=None):
     return text.encode("utf-8") if is_bytes else text
 
 
-def sanitize_secrets_in_text(s, secrets=(), dont_hide_keys=(), found=None):
-    # type: (str, Iterable[str], Iterable[str], Optional[set]) -> str
+def sanitize_secrets_in_text(s, secrets=(), dont_hide_keys=(), hide_all=None, found=None):
+    # type: (str, Iterable[str], Iterable[str], Optional[bool], Optional[set]) -> str
     """
     Masks credentials in free text (bash scripts, embedded clearml.conf snippets) where the names are not known:
     NAME=VALUE (or NAME = VALUE) assignments, command line flags and `config set` / `configure set` settings whose
@@ -345,10 +645,18 @@ def sanitize_secrets_in_text(s, secrets=(), dont_hide_keys=(), found=None):
 
     :param secrets: values to mask wherever they appear (see mask_credentials)
     :param dont_hide_keys: names whose NAME=VALUE assignments are not masked for their name
-    :param found: if given, (name, value) is added to it for each masked value (see _masker), so they can be masked
-        by value where their format is not recognized (e.g. in the output of a script that writes them to a file and
-        prints it)
+    :param hide_all: mask the value of every NAME=VALUE (or NAME = VALUE, NAME: VALUE) assignment, `--option=value`,
+        quoted JSON / YAML / dict field and `config set` setting (default: agent.hide_all_values)
+    :param found: if given, (name, value) is added to it for each value masked for its name (see _masker; the names
+        agent.hide_secrets_extra_patterns matches included, not the values masked for hide_all only), so they can be
+        masked by value where their format is not recognized (e.g. in the output of a script that writes them to a
+        file and prints it)
     """
+    hide_all = _hide_all_values if hide_all is None else hide_all
+    if hide_all and found is not None:
+        # hide_all masks whole values that can hold a value masked for its name (`JAVA_OPTS = -Dsentry.dsn=x`): those
+        # are found as without it
+        sanitize_secrets_in_text(s=s, secrets=secrets, dont_hide_keys=dont_hide_keys, hide_all=False, found=found)
     masker = _masker(found=found)
     assignment = (lambda m: m.group(0) if _match_name(match=m) in dont_hide_keys else masker(m))
     # literal secrets first: the patterns below could mask the first word of one and leave the rest
@@ -367,7 +675,21 @@ def sanitize_secrets_in_text(s, secrets=(), dont_hide_keys=(), found=None):
     s = _NETRC_PASSWORD_RE.sub(masker, s)
     s = _LOGIN_SHORT_PASSWORD_RE.sub(masker, s)
     s = _HERE_STRING_RE.sub(masker, s)
-    return _PASSWORD_STDIN_RE.sub(_masker(found=found, masked=" ******** "), s)
+    s = _PASSWORD_STDIN_RE.sub(_masker(found=found, masked=" ******** "), s)
+    # after the login, here-string and --password-stdin rules: masking a word they look for (`login`, `echo`)
+    # would hide the password from them
+    if _extra_secret_name_res or hide_all:
+        s = _mask_line_values(s=s, hide_all=hide_all, found=found)
+        s = _mask_quoted_fields(s=s, hide_all=hide_all, found=found)
+        s = _ANY_CONFIG_SET_RE.sub(lambda m: _mask_named_value(match=m, hide_all=hide_all, found=found), s)
+        s = _ANY_DASHED_HEADER_RE.sub(lambda m: _mask_named_value(
+            match=m, hide_all=hide_all and m.string[m.start() - 1:m.start()] in ("'", '"'), found=found), s)
+    if _extra_secret_name_res:
+        s = _mask_extra_secrets(s=s, found=found)
+    if hide_all:
+        s = _HIDE_ALL_ASSIGNMENT_RE.sub("\\1\\2********", s)
+        s = _HIDE_ALL_FLAG_RE.sub("\\1********", s)
+    return s
 
 
 def _sanitize_base64_script(value, secrets=(), dont_hide_keys=(), found=None):
@@ -414,8 +736,9 @@ class DockerArgsSanitizer:
 
     @classmethod
     def sanitize_docker_command(
-            cls, session, docker_command, secret_env=None, force=False, dont_hide_keys=(), found=None):
-        # type: (Session, List[str], Optional[Mapping[str, str]], bool, Iterable[str], Optional[set]) -> List[str]
+            cls, session, docker_command, secret_env=None, force=False, dont_hide_keys=(), hide_all=None,
+            found=None):
+        # type: (Session, List[str], Optional[Mapping], bool, Iterable[str], Optional[bool], Optional[set]) -> List[str]
         """
         :param secret_env: environment variables to hide whatever their names (e.g. vault environment values):
             their `-e NAME=value` and `--env=NAME=value` values, and their values of at least
@@ -423,14 +746,18 @@ class DockerArgsSanitizer:
         :param force: mask even when agent.hide_docker_command_env_vars is disabled (e.g. to tell whether the
             command holds credentials)
         :param dont_hide_keys: names not to hide for looking like credentials (see get_dont_hide_keys). Names hidden
-            by name anyway (extra_keys, the agent's own credentials, secret_env) stay hidden
+            by name anyway (extra_keys, the agent's own credentials, secret_env, hide_secrets_extra_patterns) stay
+            hidden, and so does every value with hide_all
+        :param hide_all: mask every environment variable value and the value of every NAME=VALUE assignment
+            (default: agent.hide_all_values)
         :param found: if given, (name, value) is added to it for each environment variable, and for each value the
             text masking hides (see sanitize_secrets_in_text)
         """
         if not docker_command:
             return docker_command
 
-        enabled = force or (
+        hide_all = _hide_all_values if hide_all is None else hide_all
+        enabled = force or hide_all or (
             session.config.get('agent.hide_docker_command_env_vars.enabled', False) or ENV_DOCKER_ARGS_HIDE_ENV.get()
         )
         if not enabled:
@@ -479,15 +806,20 @@ class DockerArgsSanitizer:
                         # special case - this contains a complete docker command
                         val = " ".join(cls.sanitize_docker_command(
                             session=session, docker_command=re.split(r"\s", val), secret_env=secret_env, force=force,
-                            dont_hide_keys=dont_hide_keys, found=found))
-                    elif key in keys or (_SECRET_ENV_NAME_RE.match(key) and key not in dont_hide_keys):
+                            dont_hide_keys=dont_hide_keys, hide_all=hide_all, found=found))
+                    elif key in keys or is_extra_secret_name(name=key) or (
+                            _SECRET_ENV_NAME_RE.match(key) and key not in dont_hide_keys):
                         val = "********"
-                    elif key == "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64":
-                        # agent.docker_preprocess_bash_script in bootstrap mode: decoding it is all it takes to read it
-                        val = _sanitize_base64_script(
-                            value=val, secrets=secrets, dont_hide_keys=dont_hide_keys, found=found)
-                    elif parse_embedded_urls:
-                        val = sanitize_urls(val)[0]
+                    else:
+                        if key == "CLEARML_BOOTSTRAP_CUSTOM_CMD_BASE64":
+                            # agent.docker_preprocess_bash_script in bootstrap mode: decoding it is all it takes to
+                            # read it
+                            val = _sanitize_base64_script(
+                                value=val, secrets=secrets, dont_hide_keys=dont_hide_keys, found=found)
+                        elif parse_embedded_urls:
+                            val = sanitize_urls(val)[0]
+                        if hide_all:
+                            val = "********"
                     result[index] = "{}{}={}".format(prefix, key, val)
                 elif parse_embedded_urls and not item.startswith("-"):
                     item, changed = sanitize_urls(item)
@@ -498,19 +830,20 @@ class DockerArgsSanitizer:
 
         # setup scripts (extra_docker_shell_script, docker_init_bash_script) are embedded in the command
         return [
-            sanitize_secrets_in_text(s=item, secrets=secrets, dont_hide_keys=dont_hide_keys)
+            sanitize_secrets_in_text(s=item, secrets=secrets, dont_hide_keys=dont_hide_keys, hide_all=hide_all)
             if isinstance(item, str) else item for item in result
         ]
 
     @classmethod
-    def sanitize_container(cls, session, container, dont_hide_keys=()):
-        # type: (Session, Optional[Mapping], Iterable[str]) -> dict
+    def sanitize_container(cls, session, container, dont_hide_keys=(), hide_all=None):
+        # type: (Session, Optional[Mapping], Iterable[str], Optional[bool]) -> dict
         """
         Returns a copy of a container section or a match rule (image, arguments, setup_shell_script) with the
         credentials in its arguments and setup script masked, whatever agent.hide_docker_command_env_vars.enabled
         says. Masked before serializing: the masking patterns expect shell text, not JSON-escaped text.
 
         :param dont_hide_keys: names not to hide for looking like credentials (see get_dont_hide_keys)
+        :param hide_all: mask every value (default: agent.hide_all_values)
         """
         container = dict(container or {})
         arguments = container.get("arguments")
@@ -522,13 +855,14 @@ class DockerArgsSanitizer:
         if arguments:
             container["arguments"] = cls.sanitize_docker_command(
                 session=session, docker_command=[str(arg) for arg in arguments], force=True,
-                dont_hide_keys=dont_hide_keys)
+                dont_hide_keys=dont_hide_keys, hide_all=hide_all)
         script = container.get("setup_shell_script")
         if isinstance(script, (list, tuple)):
             # masked as the script it runs as, so a command continued on the next line is masked whole
             script = "\n".join(str(line) for line in script)
         if script:
-            container["setup_shell_script"] = sanitize_secrets_in_text(s=str(script), dont_hide_keys=dont_hide_keys)
+            container["setup_shell_script"] = sanitize_secrets_in_text(
+                s=str(script), dont_hide_keys=dont_hide_keys, hide_all=hide_all)
         return container
 
     @staticmethod

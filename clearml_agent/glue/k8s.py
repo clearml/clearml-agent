@@ -32,7 +32,7 @@ from clearml_agent.glue.utilities import get_path, get_bash_output
 from clearml_agent.glue.pending_pods_daemon import PendingPodsDaemon
 from clearml_agent.helper.base import safe_remove_file
 from clearml_agent.helper.dicts import merge_dicts
-from clearml_agent.helper.docker_args import DockerArgsSanitizer
+from clearml_agent.helper.docker_args import DockerArgsSanitizer, secret_masking_config, secret_masking_env
 from clearml_agent.helper.hash import md5
 from clearml_agent.helper.process import get_bash_output, stringify_bash_output
 from clearml_agent.helper.resource_monitor import ResourceMonitor
@@ -508,6 +508,9 @@ class K8sIntegration(Worker):
             # the values this glue uses: the end of ~/clearml.conf wins over the image's configuration files
             '{}: {}'.format(key, json.dumps(get_config_file_switch(session=self._session, key=key)))
             for key in CONFIG_FILE_ONLY_KEYS
+        ] + [
+            # and at least the masking this glue uses, set in its configuration, vaults or environment
+            '{}: {}'.format(key, json.dumps(value)) for key, value in secret_masking_config().items()
         ]
 
     def run_one_task(self, queue: Text, task_id: Text, worker_args=None, task_session=None, **_):
@@ -1001,6 +1004,10 @@ class K8sIntegration(Worker):
             if task_token:
                 # TODO: find a way to base64 encode the token
                 add_or_update_env_var('CLEARML_AUTH_TOKEN', task_token)
+            # the agent the image runs (an app image's entrypoint runs `clearml_agent execute`) gets no configuration
+            # file from the glue: at least the masking this glue uses, over the task's own variables of these names
+            for name, value in secret_masking_env().items():
+                add_or_update_env_var(name, value)
 
             return self._merge_containers(
                 container, dict(name=pod_name, image=docker_image)
