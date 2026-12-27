@@ -11,7 +11,8 @@ from base64 import b64encode
 from os import environ
 from random import random
 from threading import Lock
-from typing import Text, Sequence, Mapping, Iterable, TypeVar, Callable, Tuple, Optional
+from typing import Text, Sequence, Mapping, Iterable, TypeVar, Callable, Tuple, Optional, Union, Set
+from urllib.parse import quote
 
 from .._vendor import attr
 from .._vendor.furl import furl
@@ -41,6 +42,61 @@ from clearml_agent.helper.hash import md5
 from clearml_agent.helper.os.locks import FileLock
 from clearml_agent.helper.process import DEVNULL, Argv, PathLike, COMMAND_SUCCESS, find_executable
 from clearml_agent.session import Session
+
+
+MASKED_CREDENTIAL = "********"
+
+# matches the "user:password@" or "user@" part of a URL such as "https://user:password@host/repo.git"
+# the user may be empty ("https://:token@host/repo.git"), and the password is everything up to the last "@"
+# before the path, so a password containing an unquoted "@" does not get partially printed
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?P<scheme>\b[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^/@\s:'\"]*)(?::(?P<password>[^/\s'\"]*))?@"
+)
+
+# passwords that are not the secret, the access token is then passed as the user
+# (e.g. "https://token@host/repo.git", "https://token:x-oauth-basic@host/repo.git")
+_PLACEHOLDER_PASSWORDS = ("", "x-oauth-basic")
+
+# matches the credentials of an authorization header, e.g. http.extraheader="Authorization: Bearer token"
+_AUTHORIZATION_HEADER_RE = re.compile(r"(?P<prefix>\bAuthorization:\s*(?:Bearer|Basic)\s+)[^\s'\"]+", re.IGNORECASE)
+
+# a shorter secret is not masked as a literal: it is replaced as a plain substring, so it would also hide
+# unrelated output (a password of "1234" masks part of a commit id, "git" masks every git command).
+# A password in a URL or in an authorization header is masked regardless of its length
+MIN_LITERAL_SECRET_LENGTH = 8
+
+
+def _mask_url_credentials(match):
+    scheme, user, password = match.group("scheme", "user", "password")
+    if (password or "").lower() in _PLACEHOLDER_PASSWORDS and scheme.lower().endswith(("http://", "https://")):
+        # there is no real password, so the user might be an access token.
+        # This is only done for http(s), the user of other URLs is not a secret (e.g. "ssh://git@host/repo.git")
+        user = user and MASKED_CREDENTIAL
+    if password:
+        password = MASKED_CREDENTIAL
+    return "{}{}{}@".format(scheme, user, "" if password is None else ":" + password)
+
+
+def mask_credentials(output, secrets=()):
+    # type: (Optional[Union[str, bytes]], Iterable[str]) -> Optional[Union[str, bytes]]
+    """
+    Mask passwords embedded in URLs (any URL, not only a specific one) and in authorization headers,
+    as well as any literal secret of at least MIN_LITERAL_SECRET_LENGTH characters (and its URL-quoted form)
+    appearing in `output`. Returns the same type (str or bytes) as given.
+    The user of an http(s) URL without a password is masked as well, since it might be an access token.
+    """
+    if not output:
+        return output
+    is_bytes = isinstance(output, (bytes, bytearray))
+    text = output.decode("utf-8", errors="replace") if is_bytes else output
+    text = _URL_CREDENTIALS_RE.sub(_mask_url_credentials, text)
+    text = _AUTHORIZATION_HEADER_RE.sub(r"\g<prefix>{}".format(MASKED_CREDENTIAL), text)
+    for secret in secrets:
+        if not secret or len(secret) < MIN_LITERAL_SECRET_LENGTH:
+            continue
+        for variant in {secret, quote(secret, safe="")}:
+            text = text.replace(variant, MASKED_CREDENTIAL)
+    return text.encode("utf-8") if is_bytes else text
 
 
 class VcsFactory(object):
@@ -326,7 +382,7 @@ class VCS(object):
                 )
                 if new_url != self.url:
                     print("Using SSH credentials - replacing https url '{}' with ssh url '{}'".format(
-                        self.url, new_url))
+                        mask_credentials(self.url), mask_credentials(new_url)))
                     self.url = new_url
                 return
 
@@ -344,7 +400,7 @@ class VCS(object):
                 )
                 if new_url != self.url:
                     print("Using SSH credentials - ssh url '{}' with ssh url '{}'".format(
-                        self.url, new_url))
+                        mask_credentials(self.url), mask_credentials(new_url)))
                     self.url = new_url
                 return
             elif parsed_url.scheme == "ssh":
@@ -378,7 +434,7 @@ class VCS(object):
         new_url = self.replace_ssh_url(self.url, replacement_scheme=repl_scheme)
         if new_url != self.url:
             print("Using user/pass credentials - replacing ssh url '{}' with https url '{}'".format(
-                self.url, new_url))
+                mask_credentials(self.url), mask_credentials(new_url)))
             self.url = new_url
 
         # # if we have git_user / git_pass replace ssh credentials with https authentication
@@ -430,29 +486,42 @@ class VCS(object):
             return
 
         try:
-            self._print_output(self._normalize_output(self.get_stderr(*clone_command)))
+            # get_stderr() masks credentials in both its result and the raised exception
+            self._print_output(self.get_stderr(*clone_command))
         except subprocess.CalledProcessError as e:
             # In Python 3, subprocess.CalledProcessError has a `stderr` attribute,
             # but since stderr is redirect to `subprocess.PIPE` it will appear in the usual `output` attribute
             if e.output:
-                e.output = self._normalize_output(e.output)
                 self._print_output(e.output)
             raise
 
-    def _normalize_output(self, result):
+    def _known_secrets(self):
+        # type: () -> Set[str]
         """
-        Returns result string without user's password.
-        NOTE: ``self.get_stderr``'s result might or might not have the same type as ``e.output`` in case of error.
+        Passwords that might show up in VCS commands or output: the one embedded in the task's URL,
+        and the one added from the agent's configuration
         """
-        string_type = (
-            ensure_text
-            if isinstance(result, six.text_type)
-            else ensure_binary
-        )
-        return result.replace(
-            string_type(self.url),
-            string_type(furl(self.url).remove(password=True).tostr()),
-        )
+        secrets = set()
+        # do not pass the log, add_auth() logs credentials matching info
+        for url in (self.url, self.add_auth(self.session.config, self.url)):
+            # noinspection PyBroadException
+            try:
+                password = furl(url).password
+            except Exception:
+                password = None
+            if password:
+                secrets.add(password)
+        return secrets
+
+    @staticmethod
+    def _mask_called_process_error(error, secrets):
+        # type: (subprocess.CalledProcessError, Iterable[str]) -> None
+        if isinstance(error.cmd, (list, tuple)):
+            error.cmd = [mask_credentials(str(word), secrets) for word in error.cmd]
+        else:
+            error.cmd = mask_credentials(error.cmd, secrets)
+        error.output = mask_credentials(error.output, secrets)
+        error.stderr = mask_credentials(error.stderr, secrets)
 
     @staticmethod
     def _print_output(output):
@@ -479,7 +548,84 @@ class VCS(object):
         Remove stdin so git/hg can't ask for passwords.
         ``kwargs`` can override all arguments passed to subprocess.
         """
-        return self._call_subprocess(subprocess.check_call, argv, **kwargs)
+        return self._call_subprocess(self._check_call_masked, argv, **kwargs)
+
+    def _check_call_masked(self, cmd, **kwargs):
+        """
+        Same as subprocess.check_call(), but stderr is forwarded line by line with credentials masked
+        (unless the caller explicitly redirects stderr)
+        """
+        if "stderr" in kwargs:
+            return subprocess.check_call(cmd, **kwargs)
+        secrets = self._known_secrets()
+        # when our stderr is a terminal the command gets one as well, otherwise it stops reporting progress
+        terminal_fd, command_fd = self._open_stderr_terminal()
+        try:
+            process = subprocess.Popen(
+                cmd, stderr=subprocess.PIPE if command_fd is None else command_fd, **kwargs
+            )
+        except Exception:
+            if terminal_fd is not None:
+                os.close(terminal_fd)
+            raise
+        finally:
+            if command_fd is not None:
+                os.close(command_fd)
+        try:
+            read_fd = process.stderr.fileno() if terminal_fd is None else terminal_fd
+            pending = b""
+            while True:
+                try:
+                    chunk = os.read(read_fd, 4096)
+                except OSError:
+                    # this is how linux reports that the command closed the terminal
+                    chunk = b""
+                # a progress line ends with "\r", forward it without waiting for the "\n"
+                lines = (pending + chunk).splitlines(True)
+                pending = b""
+                if chunk and lines and not lines[-1].endswith((b"\r", b"\n")):
+                    pending = lines.pop()
+                for line in lines:
+                    sys.stderr.write(mask_credentials(line.decode("utf-8", errors="replace"), secrets))
+                    sys.stderr.flush()
+                if not chunk:
+                    break
+        finally:
+            if terminal_fd is None:
+                process.stderr.close()
+            else:
+                os.close(terminal_fd)
+        code = process.wait()
+        if code != COMMAND_SUCCESS:
+            raise subprocess.CalledProcessError(returncode=code, cmd=cmd)
+        return code
+
+    @staticmethod
+    def _open_stderr_terminal():
+        # type: () -> Tuple[Optional[int], Optional[int]]
+        """
+        If our stderr is a terminal, open a pseudo terminal to be used as the stderr of a command.
+        Returns the file descriptor to read the command's stderr from and the one to pass to the command,
+        or (None, None) when our stderr is not a terminal or a pseudo terminal is not available (e.g. windows)
+        """
+        # noinspection PyBroadException
+        try:
+            if not sys.stderr.isatty():
+                return None, None
+            import pty
+            import termios
+            terminal_fd, command_fd = pty.openpty()
+        except Exception:
+            return None, None
+        # noinspection PyBroadException
+        try:
+            # our stderr already translates "\n" to "\r\n", do not do it twice
+            attributes = termios.tcgetattr(command_fd)
+            attributes[1] &= ~termios.OPOST
+            termios.tcsetattr(command_fd, termios.TCSANOW, attributes)
+        except Exception:
+            pass
+        return terminal_fd, command_fd
 
     def call_with_stdin(self, input_, *argv, **kwargs):
         # type: (...) -> Tuple[int, str]
@@ -502,7 +648,11 @@ class VCS(object):
         )
         _, stderr = process.communicate(input_)
         if stderr:
-            self.log.warning("%s: %s", self._get_vcs_command(argv), stderr)
+            secrets = self._known_secrets()
+            stderr = mask_credentials(stderr, secrets)
+            self.log.warning(
+                "%s: %s", mask_credentials(str(self._get_vcs_command(argv)), secrets), stderr
+            )
         return process.returncode, Text(stderr)
 
     def get_stderr(self, *argv, **kwargs):
@@ -516,12 +666,14 @@ class VCS(object):
         )
         _, stderr = process.communicate()
         code = process.poll()
+        secrets = self._known_secrets()
+        stderr = mask_credentials(stderr, secrets)
         if code == COMMAND_SUCCESS:
             return stderr
-        with Argv.normalize_exception(censor_password=True):
-            raise subprocess.CalledProcessError(
-                returncode=code, cmd=argv, output=stderr
-            )
+        error = subprocess.CalledProcessError(returncode=code, cmd=argv, output=stderr)
+        self._mask_called_process_error(error, secrets)
+        with Argv.normalize_exception():
+            raise error
 
     def _call_subprocess(self, func, argv, **kwargs):
         # type: (Callable[..., RType], Iterable[Text], dict) ->  RType
@@ -529,7 +681,9 @@ class VCS(object):
         cwd = cwd and str(cwd)
         kwargs = dict(
             dict(
-                censor_password=True,
+                # the credentials are masked here, see _mask_called_process_error(). Argv's censoring removes
+                # the password from the URL, and the user left on its own is then masked as a possible token
+                censor_password=False,
                 cwd=cwd,
                 stdin=DEVNULL,
                 stdout=DEVNULL,
@@ -538,8 +692,13 @@ class VCS(object):
             **kwargs
         )
         command = self._get_vcs_command(argv)
-        self.log.debug("Running: %s", list(command))
-        return command.call_subprocess(func, **kwargs)
+        secrets = self._known_secrets()
+        self.log.debug("Running: %s", mask_credentials(str(list(command)), secrets))
+        try:
+            return command.call_subprocess(func, **kwargs)
+        except subprocess.CalledProcessError as e:
+            self._mask_called_process_error(e, secrets)
+            raise
 
     def _get_vcs_command(self, argv):
         # type: (Iterable[PathLike]) -> Argv
@@ -915,7 +1074,7 @@ def clone_repository_cached(session, execution, destination):
         "agent.vcs_cache.lock_timeout_sec", DEFAULT_VCS_CACHE_LOCK_TIMEOUT_SEC))
     repo_url = execution.repository or ''  # type: str
     parsed_url = furl(repo_url)
-    no_password_url = parsed_url.copy().remove(password=True).url
+    no_password_url = mask_credentials(parsed_url.url)
 
     clone_folder_name = Path(str(furl(repo_url).path)).name  # type: str
     clone_folder = Path(destination) / clone_folder_name

@@ -171,6 +171,7 @@ from clearml_agent.helper.resource_monitor import ResourceMonitor
 from clearml_agent.helper.runtime_verification import check_runtime, print_uptime_properties
 from clearml_agent.helper.singleton import Singleton
 from clearml_agent.helper.docker_args import DockerArgsSanitizer, DockerArgsTemplateResolver
+from clearml_agent.helper.repo import mask_credentials
 from clearml_agent.session import Session
 from .events import Events
 from clearml_agent.commands import bootstrap
@@ -4365,16 +4366,24 @@ class Worker(ServiceCommandSection):
             )
 
         print("Executing task id [%s]:" % current_task.id)
-        sanitized_execution = attr.evolve(
+        for pair in attr.asdict(self._sanitize_execution_info(execution)).items():
+            print("{} = {}".format(*pair))
+        print()
+        return execution
+
+    def _sanitize_execution_info(self, execution):
+        # type: (ExecutionInfo) -> ExecutionInfo
+        """
+        Return a copy of the execution info that is safe to print,
+        i.e. without the password in the repository URL and without the secrets in the docker command
+        """
+        return attr.evolve(
             execution,
+            repository=mask_credentials(execution.repository),
             docker_cmd=" ".join(DockerArgsSanitizer.sanitize_docker_command(
                 self._session, shlex.split(execution.docker_cmd or ""))
             ),
         )
-        for pair in attr.asdict(sanitized_execution).items():
-            print("{} = {}".format(*pair))
-        print()
-        return execution
 
     def get_repo_info(self, execution, task, venv_folder):
         # type: (ExecutionInfo, tasks_api.Task, str) -> Tuple[str, Optional[VCS], Optional[RepoInfo]]
@@ -4446,7 +4455,7 @@ class Worker(ServiceCommandSection):
         except CommandFailedError:
             raise
         except Exception as ex:
-            print('Repository cloning failed: {}'.format(ex))
+            print('Repository cloning failed: {}'.format(mask_credentials(str(ex))))
             task.failed(
                 status_reason="failed cloning repository",
                 status_message=self._task_status_change_message,
@@ -4457,7 +4466,8 @@ class Worker(ServiceCommandSection):
                 "Failed cloning repository. \n"
                 "1) Make sure you pushed the requested commit:\n{}\n"
                 "2) Check if remote-worker has valid credentials [see worker configuration file]".format(
-                    str(execution).replace('ExecutionInfo', '', 1).replace('version_num', 'commit_id', 1))
+                    str(self._sanitize_execution_info(execution))
+                    .replace('ExecutionInfo', '', 1).replace('version_num', 'commit_id', 1))
             )
         return vcs, repo_info
 
