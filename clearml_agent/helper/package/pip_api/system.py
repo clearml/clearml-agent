@@ -7,6 +7,7 @@ from typing import Text, Optional
 from clearml_agent.definitions import PIP_EXTRA_INDICES, PROGRAM_NAME, ENV_PIP_EXTRA_INSTALL_FLAGS
 from clearml_agent.helper.package.base import PackageManager
 from clearml_agent.helper.process import Argv, DEVNULL
+from clearml_agent.helper.repo import mask_credentials
 from clearml_agent.session import Session
 
 
@@ -18,7 +19,7 @@ class SystemPip(PackageManager):
         Program interface to the system pip.
         """
         super(SystemPip, self).__init__()
-        self._bin = Path(interpreter or sys.executable)
+        self._bin = Path(interpreter or sys.executable) if interpreter or sys.executable else None
         self.session = session
 
     @property
@@ -35,9 +36,9 @@ class SystemPip(PackageManager):
         try:
             self.run_with_env(('install', '-r', path) + self.install_flags(), cwd=self.cwd)
         except Exception:
-            print("ERROR: installing pip requirements failed, requirements.txt:\n{}\n".format(
+            print("ERROR: installing pip requirements failed, requirements.txt:\n{}\n".format(mask_credentials(
                 "\n".join([line for line in Path(path).read_text().splitlines() if line.strip()])
-            ))
+            )))
             raise
 
     def install_packages(self, *packages):
@@ -95,7 +96,7 @@ class SystemPip(PackageManager):
 
         # Debug print
         if self.session.debug_mode:
-            print(command)
+            print(mask_credentials(str(command)))
 
         return (command.get_output if output else command.check_call)(stdin=DEVNULL, env=env, **kwargs)
 

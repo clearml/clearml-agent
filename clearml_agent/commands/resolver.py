@@ -107,7 +107,8 @@ def resolve_default_container(session, task_id, container_config, ignore_match_r
                     matched = False
                     break
             except Exception:
-                print('Failed parsing regular expression \"{}\" in rule: {}'.format(term, entry))
+                print('Failed parsing regular expression \"{}\" in rule: {}'.format(
+                    term, DockerArgsSanitizer.sanitize_container(session=session, container=entry)))
                 matched = False
                 break
 

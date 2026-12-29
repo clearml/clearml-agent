@@ -7,7 +7,8 @@ import platform
 import re
 import sys
 from copy import deepcopy
-from typing import Any, Callable
+from fnmatch import fnmatchcase
+from typing import Any, Callable, Iterable
 
 from ._vendor import attr
 from ._vendor.pathlib2 import Path
@@ -20,7 +21,15 @@ from clearml_agent.definitions import ENVIRONMENT_CONFIG, ENV_TASK_EXECUTE_AS_US
 from clearml_agent.errors import APIError
 from clearml_agent.helper.base import HOCONEncoder
 from clearml_agent.helper.process import Argv
-from clearml_agent.helper.docker_args import DockerArgsSanitizer, sanitize_urls
+from clearml_agent.helper.docker_args import (
+    DOCKER_SCRIPT_KEYS,
+    DockerArgsSanitizer,
+    configure_secret_masking,
+    is_extra_secret_name,
+    sanitize_secrets_in_text,
+    sanitize_urls,
+    secret_masking_settings,
+)
 from .version import __version__
 
 POETRY = "poetry"
@@ -64,6 +73,85 @@ def tree(*args):
     return ConfigTree(args)
 
 
+def get_config_file_switch(session, key):
+    # type: (Any, str) -> bool
+    """
+    One of backend_config.defs.CONFIG_FILE_ONLY_KEYS (default true) as the agent's configuration file sets it: without
+    the user's vaults the session merged in (the task owner's, for an agent that runs a task with the owner's token)
+    """
+    config = session.config if session.pre_vault_config is None else session.pre_vault_config
+    value = config.get(key, True)
+    # a quoted value ("false") is read as a boolean, and an empty one (`mask_task_output: null`) is the default
+    if isinstance(value, str):
+        value = value.strip().lower() not in ("false", "no", "off", "0") if value.strip() else None
+    return True if value is None else bool(value)
+
+
+_PRINTOUT_DEFAULTS = {
+    "dont_hide_secrets": ("^enable_git_ask_pass$", "^hide_secrets_extra_patterns$"),
+    "hide_secrets": (
+        "^sanitize_config_printout$", "secret", "pass", "token", "account_key", "access_key", "^key$", "contents",
+        "^auto_scaler$",
+    ),
+    "hide_secrets_recursive": ("^environment$",),
+    "docker_commands": ("^extra_docker_arguments$",),
+    "urls": ("^extra_index_url$",),
+}
+
+
+def _printout_rules(config, key):
+    """The key patterns of agent.sanitize_config_printout.<key>"""
+    return [
+        re.compile(x, re.IGNORECASE)
+        for x in config.get(f"agent.sanitize_config_printout.{key}", default=_PRINTOUT_DEFAULTS[key])
+    ]
+
+
+# files whose contents are a credential whatever their names look like (is_credential_name also takes names such as
+# token, api_key.json and .git-credentials)
+_CREDENTIAL_FILE_NAMES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key", "*.p12", "*.pfx", "secrets.*",
+                          ".netrc", ".pgpass", "credentials*")
+
+
+def get_config_secret_values(config):
+    # type: (Any) -> set
+    """
+    (name, value) for every text value of the configuration, named by its key (a list's items by the list's key), and
+    for each credential the printouts' masking finds in it (see sanitize_secrets_in_text). Which of them are masked
+    in task output is decided by name (Worker._set_log_secrets). agent.sanitize_config_printout and
+    agent.hide_secrets_extra_patterns are left out: they hold key patterns (`contents`, `account_key`), and a broad
+    extra pattern would match their names
+    """
+    found = set()
+
+    def add(name, value):
+        if isinstance(value, dict):
+            # a `files` entry's contents is also named by its file name (~/.cache/huggingface/token,
+            # ~/.git-credentials), or is a credential by it (~/.ssh/id_rsa, ~/.netrc)
+            if isinstance(value.get("path"), str) and isinstance(value.get("contents"), str):
+                file_name = os.path.basename(value["path"])
+                credential_file = any(fnmatchcase(file_name.lower(), pattern) for pattern in _CREDENTIAL_FILE_NAMES)
+                found.add((None if credential_file else file_name, value["contents"].strip()))
+            for key, item in value.items():
+                add(name=key, value=item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add(name=name, value=item)
+        elif isinstance(value, str):
+            found.add((name, value))
+            sanitize_secrets_in_text(s=value, found=found)
+
+    values = config.as_plain_ordered_dict()
+    agent = values.get("agent")
+    if isinstance(agent, dict):
+        # names and key patterns, not secrets: extra_keys and dont_hide_keys hold names, sanitize_config_printout and
+        # hide_secrets_extra_patterns key patterns (a broad extra pattern would match their names)
+        values = dict(values, agent={k: v for k, v in agent.items() if k not in (
+            "hide_docker_command_env_vars", "sanitize_config_printout", "hide_secrets_extra_patterns")})
+    add(name=None, value=values)
+    return found
+
+
 class Session(_Session):
     version = __version__
     force_debug = False
@@ -95,6 +183,8 @@ class Session(_Session):
             self.config = load()
         else:
             super(Session, self).__init__(*args, **kwargs)
+
+        self.apply_secret_masking_config()
 
         # set force debug mode, if it's on:
         if Session.force_debug:
@@ -242,22 +332,50 @@ class Session(_Session):
             except:
                 pass
 
-    def print_configuration(self):
-        def load_config(key, default):
-            return [re.compile(x) for x in self.config.get(f"agent.sanitize_config_printout.{key}", default=default)]
+    def apply_secret_masking_config(self):
+        # The configuration file's settings (pre_vault_config, before the vaults were merged in) are kept whatever the
+        # vaults set: the agent that runs a task loads its owner's vaults. A vault, like the CLEARML_AGENT_HIDE_*
+        # environment variables, can add patterns and turn hide_all_values on, not remove or turn off what the file
+        # sets. The generic CLEARML_AGENT__... variables do not set them (ADDITIVE_MASKING_KEYS).
+        configs = [self.config] if self.pre_vault_config is None else [self.pre_vault_config, self.config]
+        configure_secret_masking(layers=[
+            (config.get("agent.hide_secrets_extra_patterns", None), config.get("agent.hide_all_values", False))
+            for config in configs
+        ])
 
-        dont_hide_secret_keys = load_config("dont_hide_secrets", ("^enable_git_ask_pass$",))
-        hide_secret_keys = load_config("hide_secrets", ("secret", "pass", "token", "account_key", "contents"))
-        hide_secret_section_keys = load_config("hide_secrets_recursive", ("^environment$",))
-        docker_cmd_keys = load_config("docker_commands", ("^extra_docker_arguments$",))
-        urls_keys = load_config("urls", ("^extra_index_url$",))
+    def print_configuration(self):
+        # the rules from the agent's configuration file: an agent that runs a task with its owner's token loads the
+        # owner's vaults, which must not be able to show what the rules hide
+        rules = self.config if self.pre_vault_config is None else self.pre_vault_config
+        dont_hide_secret_keys = _printout_rules(config=rules, key="dont_hide_secrets")
+        hide_secret_keys = _printout_rules(config=rules, key="hide_secrets")
+        # the patterns in effect: the configuration file's, and what vaults and the environment add to them
+        extra_patterns, hide_all_values = secret_masking_settings()
+        hide_secret_section_keys = _printout_rules(config=rules, key="hide_secrets_recursive")
+        docker_cmd_keys = _printout_rules(config=rules, key="docker_commands")
+        urls_keys = _printout_rules(config=rules, key="urls")
+        if self.pre_vault_config is not None:
+            # and the rules the vaults add (a company-wide rule): they can hide more, not show more
+            hide_secret_keys += _printout_rules(config=self.config, key="hide_secrets")
+            hide_secret_section_keys += _printout_rules(config=self.config, key="hide_secrets_recursive")
+            docker_cmd_keys += _printout_rules(config=self.config, key="docker_commands")
+            urls_keys += _printout_rules(config=self.config, key="urls")
 
         # remove all the secrets from the print
-        def recursive_remove_secrets(dictionary):
+        def recursive_remove_secrets(dictionary, hide_values=False):
             for k in list(dictionary):
                 if not any(r.search(k) for r in dont_hide_secret_keys):
-                    if any(r.search(k) for r in hide_secret_keys):
+                    # an extra pattern is matched as in the printed text (customer-id and sentry.dsn are customer_id
+                    # and sentry_dsn). The values of a section it names are masked and its keys shown, so the
+                    # patterns in effect stay readable when one names the agent section
+                    extra = is_extra_secret_name(name=str(k))
+                    if any(r.search(k) for r in hide_secret_keys) or (
+                        (hide_all_values or hide_values or extra) and not isinstance(dictionary[k], dict)
+                    ):
                         dictionary[k] = '****'
+                        continue
+                    if extra:
+                        recursive_remove_secrets(dictionary[k], hide_values=True)
                         continue
                     if any(r.search(k) for r in hide_secret_section_keys):
                         dictionary[k] = {key: '****' for key in dictionary[k]} \
@@ -272,18 +390,34 @@ class Session(_Session):
                     elif isinstance(value, dict):
                         dictionary[k] = {k_: sanitize_urls(v)[0] for k_, v in value.items()}
                 if isinstance(dictionary.get(k, None), dict):
-                    recursive_remove_secrets(dictionary[k])
+                    recursive_remove_secrets(dictionary[k], hide_values=hide_values)
                 elif isinstance(dictionary.get(k, None), (list, tuple)):
                     if any(r.match(k) for r in docker_cmd_keys):
                         dictionary[k] = DockerArgsSanitizer.sanitize_docker_command(self, dictionary[k])
+                    dictionary[k] = [
+                        sanitize_secrets_in_text(item) if isinstance(item, str) else item for item in dictionary[k]
+                    ]
                     for item in dictionary[k]:
                         if isinstance(item, dict):
                             recursive_remove_secrets(item)
+                elif isinstance(dictionary.get(k, None), str):
+                    dictionary[k] = sanitize_secrets_in_text(dictionary[k])
 
         config = deepcopy(self.config.to_dict())
         # remove the env variable, it's not important
         config.pop('env', None)
-        if hide_secret_keys or hide_secret_section_keys or docker_cmd_keys or urls_keys:
+        if extra_patterns and isinstance(config.get("agent"), dict):
+            # the patterns in effect: the configuration file's together with what vaults and the environment add
+            config["agent"]["hide_secrets_extra_patterns"] = [regex.pattern for regex in extra_patterns]
+        # hide_all_values hides them too, also from a sanitize_config_printout.dont_hide_secrets pattern
+        hide_docker_scripts = get_config_file_switch(session=self, key="agent.hide_docker_scripts") or hide_all_values
+        if hide_docker_scripts and isinstance(config.get("agent"), dict):
+            for key in DOCKER_SCRIPT_KEYS:
+                name = key.partition(".")[2]
+                if config["agent"].get(name):
+                    config["agent"][name] = '****'
+        if extra_patterns or hide_all_values or hide_secret_keys or hide_secret_section_keys or docker_cmd_keys or \
+                urls_keys:
             recursive_remove_secrets(config)
         # remove logging.loggers.urllib3.level from the print
         try:

@@ -1,13 +1,13 @@
 from time import sleep
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from clearml_agent.backend_api.session import Request
 from clearml_agent.glue.utilities import get_bash_output
 
 from .daemon import K8sDaemon
-from .utilities import get_path
+from .utilities import get_path, get_task_id_from_resource_name
 from .errors import GetPodsError
-from .definitions import ENV_POD_MONITOR_DISABLE_ENQUEUE_ON_PREEMPTION
+from .definitions import ENV_POD_MONITOR_DISABLE_ENQUEUE_ON_PREEMPTION, ENV_POD_MONITOR_EVICTION_REASONS
 
 
 class PendingPodsDaemon(K8sDaemon):
@@ -36,15 +36,27 @@ class PendingPodsDaemon(K8sDaemon):
         return get_path(pod, "metadata", "name")
 
     def _get_task_id(self, pod: dict):
-        prefix, _, value = self._get_k8s_resource_name(pod).rpartition('-')
-        if len(value) > 4:
-            return value
-        # we assume this is a multi-node rank x (>0) pod
-        return prefix.rpartition('-')[-1] or value
+        return get_task_id_from_resource_name(self._get_k8s_resource_name(pod))
 
     @staticmethod
-    def _get_k8s_resource_namespace(pod: dict):
+    def _get_k8s_resource_namespace(pod: dict) -> Optional[str]:
         return pod.get('metadata', {}).get('namespace', None)
+
+    @staticmethod
+    def _get_waiting_state(pod: dict) -> Optional[dict]:
+        """
+        The waiting state reported for a pending pod: the first container (init containers included) waiting for
+        an eviction reason, otherwise the first main container's. An init or sidecar container that can't pull its
+        image must fail the Task, while the main container waiting on it only reports PodInitializing.
+        """
+        eviction_reasons = ENV_POD_MONITOR_EVICTION_REASONS.get()
+        statuses = (get_path(pod, 'status', 'initContainerStatuses') or []) + \
+            (get_path(pod, 'status', 'containerStatuses') or [])
+        for status in statuses:
+            waiting = get_path(status, 'state', 'waiting')
+            if waiting and waiting.get('reason') in eviction_reasons:
+                return waiting
+        return get_path(pod, 'status', 'containerStatuses', 0, 'state', 'waiting')
 
     def target(self):
         """
@@ -85,7 +97,7 @@ class PendingPodsDaemon(K8sDaemon):
                     msg = None
                     tags = []
 
-                    waiting = get_path(pod, 'status', 'containerStatuses', 0, 'state', 'waiting')
+                    waiting = self._get_waiting_state(pod)
                     if not waiting:
                         condition = get_path(pod, 'status', 'conditions', 0)
                         if condition:
@@ -99,7 +111,7 @@ class PendingPodsDaemon(K8sDaemon):
 
                         msg = reason + (" ({})".format(message) if message else "")
 
-                        if reason == 'ImagePullBackOff':
+                        if reason in ENV_POD_MONITOR_EVICTION_REASONS.get():
                             self.delete_k8s_resource(k8s_resource=pod, msg=reason)
                             try:
                                 self._session.api_client.tasks.failed(
@@ -121,7 +133,9 @@ class PendingPodsDaemon(K8sDaemon):
                             self._last_tasks_msgs.pop(task_id, None)
                             continue
 
-                    self._update_pending_task_msg(task_id, msg, tags)
+                    self._update_pending_task_msg(
+                        task_id, msg, tags, enqueue_running_task=self._may_enqueue_running_task(pod)
+                    )
 
                 if task_id_to_pod:
                     self._process_tasks_for_pending_pods(task_id_to_pod)
@@ -194,11 +208,45 @@ class PendingPodsDaemon(K8sDaemon):
                 'K8S Glue pending monitor: failed checking aborted tasks for pending resources: {}'.format(ex)
             )
 
-    def _update_pending_task_msg(self, task_id: str, msg: str, tags: List[str] = None):
+    def _enqueue_to_pending_queue(self, task_id: str, status_reason: str, status_message: str = None):
+        """ Force enqueue a running task whose pod is pending (e.g. preempted) into the k8s pending queue """
+        # The task is usually still listed in the pending queue from when it was launched: starting it only
+        # dequeues it from its execution queue, which is not the pending queue unless the server feature set
+        # is basic (see K8sIntegration.run_one_task). Enqueueing a task that is already in the queue fails.
+        self._session.send_request(
+            service='queues',
+            action='remove_task',
+            json={"task": task_id, "queue": self._agent.k8s_pending_queue_id},
+            method=Request.def_method,
+            async_enable=False,
+        )
+        payload = {
+            "task": task_id, "force": True, "queue": self._agent.k8s_pending_queue_id, "status_reason": status_reason
+        }
+        if status_message is not None:
+            payload["status_message"] = status_message
+        return self._session.send_request(
+            service='tasks',
+            action='enqueue',
+            json=payload,
+            method=Request.def_method,
+            async_enable=False,
+        )
+
+    def _may_enqueue_running_task(self, pod: dict) -> bool:
+        """
+        Whether a pending pod means its running task lost its pod (e.g. it was preempted and replaced), so that the
+        task should be enqueued back in the k8s pending queue
+        """
+        return True
+
+    def _update_pending_task_msg(
+            self, task_id: str, msg: str, tags: List[str] = None, enqueue_running_task: bool = True
+    ):
         if not msg or self._last_tasks_msgs.get(task_id, None) == (msg, tags):
             return
         try:
-            if ENV_POD_MONITOR_DISABLE_ENQUEUE_ON_PREEMPTION.get():
+            if ENV_POD_MONITOR_DISABLE_ENQUEUE_ON_PREEMPTION.get() or not enqueue_running_task:
                 # This disables the option to enqueue the task which is supposed to sync the ClearML task status
                 # in case the pod was preempted. In some cases this does not happen due to preemption but due to
                 # cluster communication lag issues that cause us not to discover the pod is no longer pending and
@@ -217,17 +265,10 @@ class PendingPodsDaemon(K8sDaemon):
                     status = get_path(result.json(), 'data', 'tasks', 0, 'status')
                     # if task is in progress, change its status to enqueued
                     if status == "in_progress":
-                        result = self._session.send_request(
-                            service='tasks', action='enqueue',
-                            json={
-                                "task": task_id, "force": True, "queue": self._agent.k8s_pending_queue_id
-                            },
-                            method=Request.def_method,
-                            async_enable=False,
-                        )
+                        result = self._enqueue_to_pending_queue(task_id, status_reason="k8s pending scheduler")
                         if not result.ok:
                             result_msg = get_path(result.json(), 'meta', 'result_msg')
-                            self.log.debug(
+                            self.log.warning(
                                 "K8S Glue pods monitor: failed forcing task status change"
                                 " for pending task {}: {}".format(task_id, result_msg)
                             )
@@ -247,7 +288,7 @@ class PendingPodsDaemon(K8sDaemon):
             )
 
             # update last msg for this task
-            self._last_tasks_msgs[task_id] = msg
+            self._last_tasks_msgs[task_id] = (msg, tags)
         except Exception as ex:
             self.log.warning(
                 'K8S Glue pods monitor: Failed setting status message for task "{}"\nMSG: {}\nEX: {}'.format(

@@ -3,7 +3,6 @@ from __future__ import unicode_literals
 import abc
 from collections import OrderedDict
 from contextlib import contextmanager
-from hashlib import md5
 from typing import Text, Iterable, Union, Optional, Dict, List
 
 from ..._vendor import six
@@ -12,6 +11,7 @@ from ..._vendor.pathlib2 import Path
 from clearml_agent.definitions import ENV_VENV_CACHE_PATH
 from clearml_agent.helper.base import mkstemp, safe_remove_file, join_lines, select_for_platform
 from clearml_agent.helper.console import ensure_binary
+from clearml_agent.helper.hash import md5
 from clearml_agent.helper.os.folder_cache import FolderCache
 from clearml_agent.helper.process import Executable, Argv, PathLike
 
@@ -103,13 +103,36 @@ class PackageManager(object):
         return False
 
     def upgrade_pip(self):
-        result = self._install(
-            *select_for_platform(
-                windows=self.get_pip_versions(),
-                linux=self.get_pip_versions()
-            ),
-            "--upgrade"
-        )
+        if "__compiled__" in globals():
+            # Compiled agent may run offline: don't let the pip upgrade hang on an unreachable index.
+            if not self._pip_version:
+                # Nothing to enforce: keep the existing pip instead of a pointless --upgrade.
+                print("INFO: no pip version configured - keeping the pip already available in the "
+                      "environment and skipping the pip upgrade.")
+                result = None
+            else:
+                # Enforce the pin best-effort, fail fast, and keep the existing pip on failure.
+                try:
+                    result = self._install(
+                        *select_for_platform(
+                            windows=self.get_pip_versions(),
+                            linux=self.get_pip_versions()
+                        ),
+                        "--upgrade",
+                        "--retries", "1", "--timeout", "15",
+                    )
+                except Exception as ex:
+                    print("WARNING: could not set the configured pip version ({}). Continuing with the "
+                          "pip already available in the environment.".format(ex))
+                    result = None
+        else:
+            result = self._install(
+                *select_for_platform(
+                    windows=self.get_pip_versions(),
+                    linux=self.get_pip_versions()
+                ),
+                "--upgrade"
+            )
 
         packages = (self.freeze(freeze_full_environment=True) or dict()).get("pip")
         if packages:

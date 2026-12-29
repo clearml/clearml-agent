@@ -1,3 +1,11 @@
+# Zed files
+.zed/
+
+# Rust / SNUG build artifacts
+clearml_snug/target/
+clearml_agent/snug/lib/
+clearml_agent/snug/bin/
+
 # Mac
 .DS_Store
 
@@ -9,10 +17,20 @@
 __pycache__
 build/
 dist/
+.venv/
 *.egg-info
+virtualenv
+.venv
 
 # VSCode
 .vscode
 
 # MirrorD
 .mirrord
+
+# SOPS encryption
+.sops.yaml
+
+.venv
+# proxy crate build artifacts
+clearml_snug/proxy/target/

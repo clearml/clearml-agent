@@ -10,6 +10,7 @@ from clearml_agent.backend_api.session import Session
 from clearml_agent.backend_api.session.defs import ENV_HOST
 from clearml_agent.backend_config.defs import LOCAL_CONFIG_FILES
 from clearml_agent.external.pyhocon import ConfigFactory, ConfigMissingException
+from clearml_agent.helper.repo import mask_credentials
 
 description = """
 Please create new clearml credentials through the settings page in your `clearml-server` web app, 
@@ -140,7 +141,7 @@ def main():
         )
         print('Enter git personal token for user \'{}\': '.format(git_user), end='')
         git_pass = input()
-        print('Git repository cloning will be using user={} token={}'.format(git_user, git_pass))
+        print('Git repository cloning will be using user={} token={}'.format(git_user, "********"))
     else:
         git_user = None
         git_pass = None
@@ -155,7 +156,8 @@ def main():
         print('Another artifact repository? (enter another url or leave blank if done):', end='')
         index_url = input().strip()
     if len(extra_index_urls):
-        print("The following artifact repositories will be added:\n\t- {}".format("\n\t- ".join(extra_index_urls)))
+        print("The following artifact repositories will be added:\n\t- {}".format(
+            mask_credentials("\n\t- ".join(extra_index_urls))))
 
     # noinspection PyBroadException
     try:
@@ -283,7 +285,7 @@ def verify_credentials(api_host, credentials):
             return False
     except Exception:
         print('Error: could not verify credentials: key={} secret={}'.format(
-            credentials.get('access_key'), credentials.get('secret_key')))
+            credentials.get('access_key'), "********"))
         return False
 
 

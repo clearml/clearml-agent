@@ -53,6 +53,16 @@ DAEMON_ARGS = dict({
         'help': 'Pipe full log to stdout/stderr, should not be used if running in background',
         'action': 'store_true',
     },
+    '--podman': {
+        'help': 'Run execution task inside a container using podman. Optional args <image> <arguments> or '
+                'specify default docker image in agent.default_docker.image / agent.default_docker.arguments '
+                'use --gpus/--cpu-only (or set NVIDIA_VISIBLE_DEVICES) to limit gpu visibility for docker. '
+                'This is identical to the --docker flag other than the fact the resulting docker run command will '
+                'contain the appropriate adjustments required by podman.',
+        'nargs': '*',
+        'default': False,
+        'group': 'Docker support',
+    },
     '--docker': {
         'help': 'Run execution task inside a docker (v19.03 and above). Optional args <image> <arguments> or '
                 'specify default docker image in agent.default_docker.image / agent.default_docker.arguments '
@@ -140,8 +150,15 @@ DAEMON_ARGS = dict({
         'help': 'Print the worker\'s schedule (uptime properties, server\'s runtime properties and listening queues)',
         'action': 'store_true',
     },
+    '--check-bootstrap': {
+        'help': 'On daemon startup, check whether the installed clearml-agent-bootstrap package is the '
+                'latest released version and print a warning if not. Has no effect if bootstrap is not detected.',
+        'action': 'store_true',
+    },
     '--use-owner-token': {
-        'help': 'Generate and use task owner token for the execution of the task',
+        'help': 'Run tasks under the identity of each task\'s owner: all calls made by the task code during execution '
+                'will use the owner\'s credentials instead of the agent\'s. This feature requires the agent to use a '
+                'ClearML Enterprise Server.',
         'action': 'store_true',
     }
 }, **WORKER_ARGS)
@@ -247,5 +264,26 @@ COMMANDS = {
     },
     'init': {
         'help': 'ClearML-Agent configuration wizard',
-    }
+    },
+    'install-bootstrap': {
+        'help': 'Install or update the clearml-agent-bootstrap package (default from GitHub Releases)',
+        'args': {
+            '--check': {
+                'help': 'Preview what would be installed without making changes',
+                'action': 'store_true',
+            },
+            '--force': {
+                'help': 'Force reinstall even if already installed',
+                'action': 'store_true',
+            },
+            '--version': {
+                'help': 'Install a specific release version (e.g. v0.3.0, 0.3.0rc0-42)',
+                'default': None,
+            },
+            '--from-file': {
+                'help': 'Install from a local .whl file instead of downloading the latest published release',
+                'default': None,
+            },
+        },
+    },
 }

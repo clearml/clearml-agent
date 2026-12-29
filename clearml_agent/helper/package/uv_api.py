@@ -1,5 +1,6 @@
 from copy import deepcopy, copy
 from functools import wraps
+from itertools import chain
 
 from ..._vendor import attr
 import sys
@@ -8,11 +9,12 @@ from ..._vendor.pathlib2 import Path
 
 import shutil
 
-from clearml_agent.definitions import ENV_AGENT_FORCE_UV
+from clearml_agent.definitions import ENV_AGENT_FORCE_UV, PIP_EXTRA_INDICES, ENV_BOOTSTRAP_UV_EXEC
 from clearml_agent.helper.base import python_version_string, rm_tree
+from clearml_agent.helper.docker_args import mask_credentials
 from clearml_agent.helper.package.base import get_specific_package_version
 from clearml_agent.helper.package.pip_api.venv import VirtualenvPip
-from clearml_agent.helper.process import Argv, DEVNULL, check_if_command_exists
+from clearml_agent.helper.process import Argv, DEVNULL, check_if_command_exists, find_executable
 from clearml_agent.session import UV
 
 
@@ -42,7 +44,7 @@ def prop_guard(prop, log_prop=None):
 
 
 class UvConfig:
-    USE_UV_BIN = False
+    USE_UV_BIN = bool(ENV_BOOTSTRAP_UV_EXEC.get())
 
     def __init__(self, session):
         # type: (str) -> None
@@ -56,7 +58,7 @@ class UvConfig:
         self._cwd = None
         self._is_sync = False
         self._uv_version = None
-        self._uv_bin = None
+        self._uv_bin = ENV_BOOTSTRAP_UV_EXEC.get() or None
         self._venv_python = None
         self._req_python_version = None
 
@@ -110,12 +112,12 @@ class UvConfig:
         func = kwargs.pop("func", Argv.get_output)
         argv = self.get_run_argv(*args, **kwargs)
 
-        self.log.debug("running: %s", argv)
+        self.log.debug("running: %s", mask_credentials(output=str(argv)))
 
-        #synced = self._is_sync
-        #self._is_sync = False
+        # synced = self._is_sync
+        # self._is_sync = False
         ret = func(argv, **kwargs)
-        #self._is_sync = synced
+        # self._is_sync = synced
         return ret
 
     def get_run_argv(self, *args, **kwargs):
@@ -137,23 +139,59 @@ class UvConfig:
             if extra_args:
                 args = args + tuple(extra_args)
             self._is_sync = True
+        elif self.session and self.session.config and args and args[0] == "run":
+            extra_args = self.session.config.get(
+                "agent.package_manager.uv_run_extra_args", None
+            )
+            if extra_args:
+                args = (args[0],) + tuple(extra_args) + tuple(args[1:])
+
+        if PIP_EXTRA_INDICES and self._is_sync and args and args[0] == "sync":
+            args = tuple(args or []) + tuple(
+                chain.from_iterable(('--extra-index-url', x) for x in PIP_EXTRA_INDICES)
+            )
+
+        if (
+            self.session
+            and self.session.config
+            and self.session.config.get("agent.package_manager.uv_unsafe_best_match", False)
+        ):
+            existing_env = kwargs["env"].get("UV_INDEX_STRATEGY")
+            if existing_env:
+                print("INFO: skipping uv_unsafe_best_match, UV_INDEX_STRATEGY already set to '{}'".format(existing_env))
+            elif any(str(a).startswith("--index-strategy") for a in args):
+                print("INFO: skipping uv_unsafe_best_match, --index-strategy already passed to uv")
+            else:
+                kwargs["env"]["UV_INDEX_STRATEGY"] = "unsafe-best-match"
 
         # Set the cache dir to venvs dir is SYNCed otherwise use the pip download as cache
-        if self._is_sync:
-            cache_dir = self.session.config.get("agent.venvs_dir", None)
-            if cache_dir is not None:
-                kwargs["env"]["UV_CACHE_DIR"] = cache_dir
-        else:
-            cache_dir = self.session.config.get("agent.pip_download_cache.path", None)
-            if cache_dir is not None:
-                kwargs["env"]["UV_CACHE_DIR"] = cache_dir
+        if not kwargs["env"].get("UV_CACHE_DIR"):
+            if self._is_sync:
+                cache_dir = self.session.config.get("agent.venvs_dir", None)
+                if cache_dir is not None:
+                    kwargs["env"]["UV_CACHE_DIR"] = cache_dir
+            else:
+                cache_dir = self.session.config.get("agent.pip_download_cache.path", None)
+                if cache_dir is not None:
+                    kwargs["env"]["UV_CACHE_DIR"] = cache_dir
 
         # if we need synced it then we cannot specify the python binary
         if not self._is_sync and self._venv_python:
             # if we have not synced then use the preinstalled venv python,
             # otherwise do not specify it
-            args_i = next(i for i, a in enumerate(args+("-", )) if a.startswith("-") or a == "python")
-            args = tuple(args[:args_i]) + ("--python", str(self._venv_python),) + tuple(args[args_i:])
+            args_i = next(
+                i
+                for i, a in enumerate(args + ("-",))
+                if a.startswith("-") or a == "python"
+            )
+            args = (
+                tuple(args[:args_i])
+                + (
+                    "--python",
+                    str(self._venv_python),
+                )
+                + tuple(args[args_i:])
+            )
         # elif "cwd" in kwargs:
         #     cwd = Path(kwargs["cwd"])/".venv"
         #     if cwd.exists():
@@ -178,16 +216,86 @@ class UvConfig:
             if cwd:
                 self._cwd = cwd
 
+            self._ensure_python_downloads_metadata()
+
             self._initialized = True
+
+    def _ensure_python_downloads_metadata(self):
+        """
+        Point UV at a *local* Python-downloads metadata file (UV_PYTHON_DOWNLOADS_JSON_URL) so it can
+        install Python from an offline resources server - UV reads that variable as a file, not http.
+
+        Driven entirely by `agent.bootstrap.uv_python_meta_file` (no-op if unset):
+          - a local path is used as-is;
+          - an http(s) URL is downloaded and every entry's download-URL host is aligned with the
+            metadata host (repairing a server that baked e.g. "localhost:8080" URLs), then UV is
+            pointed at the local copy.
+        A local file already set in UV_PYTHON_DOWNLOADS_JSON_URL (e.g. by the bootstrap script) wins.
+        The `agent.bootstrap.uv_python_meta_file` can be configured by `CLEARML_AGENT__AGENT__BOOTSTRAP__UV_PYTHON_META_FILE`.
+        Best-effort: any failure falls back to UV's default (public) downloads.
+        """
+        # noinspection PyBroadException
+        try:
+            existing = os.environ.get("UV_PYTHON_DOWNLOADS_JSON_URL")
+            if existing and os.path.isfile(existing):
+                print("INFO: UV Python download source: preconfigured metadata file '{}'".format(existing))
+                return
+
+            meta = None
+            if self.session and self.session.config:
+                meta = self.session.config.get("agent.bootstrap.uv_python_meta_file", None)
+            if not meta:
+                print("INFO: UV Python download source: public downloads (internet) - no offline "
+                      "resources server configured (agent.bootstrap.uv_python_meta_file)")
+                return
+            meta = str(meta)
+
+            if not (meta.startswith("http://") or meta.startswith("https://")):
+                if os.path.isfile(meta):  # local file path, expose as-is
+                    os.environ["UV_PYTHON_DOWNLOADS_JSON_URL"] = meta
+                    print("INFO: UV Python download source: offline metadata file '{}'".format(meta))
+                else:
+                    print("WARNING: UV Python download source: configured metadata file '{}' not found "
+                          "- falling back to public downloads (internet)".format(meta))
+                return
+
+            import json
+            import tempfile
+            from urllib.request import urlopen
+            from urllib.parse import urlsplit, urlunsplit
+
+            # UV needs the metadata as a LOCAL FILE - UV_PYTHON_DOWNLOADS_JSON_URL cannot be an URL
+            # Fetch the JSON here, align the tarball hosts (below), and write it out for UV
+            host = urlsplit(meta)
+            with urlopen(meta, timeout=30) as response:
+                data = json.loads(response.read().decode("utf-8"))
+
+            # the bootstrap resources server hosts both the JSON and the tarballs, so align every download-URL's scheme/host with the metadata host
+            for entry in (data.values() if isinstance(data, dict) else []):
+                if isinstance(entry, dict) and entry.get("url"):
+                    p = urlsplit(entry["url"])
+                    entry["url"] = urlunsplit((host.scheme, host.netloc, p.path, p.query, p.fragment))
+
+            fd, out_path = tempfile.mkstemp(prefix="clearml_uv_py_meta_", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as out_file:
+                json.dump(data, out_file)
+            os.environ["UV_PYTHON_DOWNLOADS_JSON_URL"] = out_path
+            print("INFO: UV Python download source: bootstrap resources server {}://{} (metadata {})"
+                  .format(host.scheme, host.netloc, meta))
+        except Exception as ex:
+            print("WARNING: UV Python download source: failed to use offline resources server ({}) "
+                  "- falling back to public downloads (internet)".format(ex))
 
     def get_api(self, session, python, requirements_manager, path, *args, **kwargs):
         if not self._api:
-
             self._api = UvAPI(
-                lockfile_path=self._cwd, lock_config=self,
+                lockfile_path=self._cwd,
+                lock_config=self,
                 session=session,
-                python=python or self._python,
-                requirements_manager=requirements_manager, path=path, *args, **kwargs)
+                python=python, # if python is None, this signals that we will need to install a new python version
+                requirements_manager=requirements_manager,
+                path=path,
+                *args, **kwargs)
         return self._api
 
 
@@ -218,7 +326,21 @@ class UvAPI(VirtualenvPip):
         self.set_lockfile_path(lockfile_path)
 
         if self.enabled:
-            self.lock_config.run("sync", "--locked", cwd=str(self.lockfile_path), func=Argv.check_call)
+            # noinspection PyBroadException
+            try:
+                args = ["sync"]
+                if (
+                        self.lock_file_exists
+                        and self.session.config.get("agent.package_manager.uv_sync_locked_if_lock_file", True)
+                ):
+                    args += ["--locked"]
+                self.lock_config.run(*args, cwd=str(self.lockfile_path), func=Argv.check_call)
+            except Exception as e:
+                if not self.lock_file_exists:
+                    raise
+                print("INFO: failed installing using lock file, trying without")
+                self.lock_config.run("sync", cwd=str(self.lockfile_path), func=Argv.check_call)
+
             self._installed = True
             # self.lock_config.set_binary(Path(self.lockfile_path) / ".venv" / "bin" / "python")
             return True
@@ -232,7 +354,7 @@ class UvAPI(VirtualenvPip):
     @property
     def enabled(self):
         if self._enabled is None:
-            self._enabled =  self.lockfile_path and self.lock_config.enabled and (
+            self._enabled = self.lockfile_path and self.lock_config.enabled and (
                 any((self.lockfile_path / indicator).exists() for indicator in self.INDICATOR_FILES)
             )
         return self._enabled
@@ -250,7 +372,7 @@ class UvAPI(VirtualenvPip):
                 "pip", "freeze", cwd=self.lockfile_path).get_output().splitlines()
             # list clearml_agent as well
             # packages_without_program = [package for package in packages if PROGRAM_NAME not in package]
-            return {'pip': packages}
+            return {"pip": packages}
 
         lines = self.lock_config.run(
             "pip", "freeze",
@@ -264,9 +386,7 @@ class UvAPI(VirtualenvPip):
                 p.path = str(Path(p.path).relative_to(self.lockfile_path))
                 p.line = "-e {}".format(p.path)
 
-        return {
-            "pip": [p.line for p in packages]
-        }
+        return {"pip": [p.line for p in packages]}
 
     def get_python_command(self, extra=()):
         if self.lock_config and self.lockfile_path and self.is_installed:
@@ -314,9 +434,10 @@ class UvAPI(VirtualenvPip):
             return self
 
         # no lock file create a venv
-        pip_venv = self.install_uv_package()
-        self.lock_config.set_venv_binary(self._bin)
-        self._bin = pip_venv.bin
+        if sys.executable and not ENV_BOOTSTRAP_UV_EXEC.get():
+            pip_venv = self.install_uv_package()
+            self.lock_config.set_venv_binary(self._bin)
+            self._bin = pip_venv.bin
 
         # Otherwise, we create a new venv here
         # if we want UV to create the venv we first need to install it, so we create a "temp" UV venv
@@ -332,17 +453,24 @@ class UvAPI(VirtualenvPip):
 
         # noinspection PyBroadException
         try:
-            # if no python version requested or it's the same as ours create a new venv from the currenbt one
-            if not python_version or python_version_string() == python_version:
+            python_exec = find_executable(self.python) if self.python else None
+            # if no python version requested or it's the same as existing python version, use it to create the venv
+            # we assume otherwise if there was no version match,
+            # then self.python (passed on constructor) would have been None
+            if python_exec:
                 if UvConfig.USE_UV_BIN:
                     command = Argv(self.lock_config.get_uv_bin(), "venv",
-                                   "--python", sys.executable, *self.create_flags(), str(self.path))
+                                   "--python", python_exec, *self.create_flags(), str(self.path))
                 else:
                     command = pip_venv.get_python_command(
                         extra=("-m", "uv", "venv",
-                               "--python", sys.executable, *self.create_flags(), str(self.path))
+                               "--python", python_exec, *self.create_flags(), str(self.path))
                     )
             else:
+                # validate we have a python version, default to running version
+                if not python_version:
+                    python_version = '{}.{}'.format(sys.version_info.major, sys.version_info.minor)
+
                 # create and download the new python version
                 if UvConfig.USE_UV_BIN:
                     command = Argv(self.lock_config.get_uv_bin(), "venv",
@@ -353,13 +481,19 @@ class UvAPI(VirtualenvPip):
                                "--python", python_version, *self.create_flags(), str(self.path))
                     )
 
-            print(python_version, python_version_string(), command)
+            print("INFO: {}".format(command))
             command.get_output()
         except Exception as ex:
             print("ERROR: UV venv creation failed: {}".format(ex))
-            raise ex
+            print("\nINFO: UV environment creation failed - reverting to VirtualEnv !!!\n")
+            # NOTICE: hack! change us so we are VirtualenvPip class instead!
+            self.__class__ = VirtualenvPip
+            return self.create()
+            # raise ex
 
         self._created = True
+        self._bin = Path(self.path) / "bin" / "python{}".format(python_version if python_version else "3")
+        self.lock_config.set_venv_binary(self._bin)
 
         return self
 
@@ -367,16 +501,24 @@ class UvAPI(VirtualenvPip):
         if not uv_version:
             if self.lock_config:
                 uv_version = self.lock_config.get_uv_version()
-            uv_version = uv_version or self.session.config.get("agent.package_manager.uv_version", None)
+            uv_version = uv_version or self.session.config.get(
+                "agent.package_manager.uv_version", None
+            )
 
         # check the installed version
         existing_uv_version = None
         pip_venv = VirtualenvPip(
-            session=self.session, python=self.python, requirements_manager=None,
-            path=self.path, interpreter=self.lock_config.get_binary())
+            session=self.session,
+            python=self.python,
+            requirements_manager=None,
+            path=self.path,
+            interpreter=self.lock_config.get_binary(),
+        )
         packages = (pip_venv.freeze(freeze_full_environment=True) or dict()).get("pip")
         if packages:
-            existing_uv_version = get_specific_package_version({"pip": packages}, package_name="uv")
+            existing_uv_version = get_specific_package_version(
+                {"pip": packages}, package_name="uv"
+            )
 
         argv = None
         version = None
@@ -388,10 +530,10 @@ class UvAPI(VirtualenvPip):
             # get uv version
             version = version.replace(" ", "")
             if (
-                    ("=" in version)
-                    or ("~" in version)
-                    or ("<" in version)
-                    or (">" in version)
+                ("=" in version)
+                or ("~" in version)
+                or ("<" in version)
+                or (">" in version)
             ):
                 version = version
             elif version:
@@ -399,9 +541,10 @@ class UvAPI(VirtualenvPip):
 
             if existing_uv_version:
                 from clearml_agent.helper.package.requirements import SimpleVersion
+
                 need_install = not SimpleVersion.compare_versions(
-                    existing_uv_version,
-                    *SimpleVersion.split_op_version(version))
+                    existing_uv_version, *SimpleVersion.split_op_version(version)
+                )
 
             if need_install:
                 # (we are not running it yet)
@@ -438,8 +581,11 @@ class UvAPI(VirtualenvPip):
             self._uv_install_path = str(self.path)[:-1] if str(self.path)[-1] == os.pathsep else str(self.path)
             self._uv_install_path += self.VENV_SUFFIX
             pip_venv = VirtualenvPip(
-                session=self.session, python=self.python,
-                requirements_manager=None, path=self._uv_install_path)
+                session=self.session,
+                python=self.python,
+                requirements_manager=None,
+                path=self._uv_install_path,
+            )
             pip_venv.create()
 
             # now install uv
@@ -455,7 +601,8 @@ class UvAPI(VirtualenvPip):
         else:
             print(
                 "Notice: `uv` {}was found, version required is {}, skipping uv installation".format(
-                    existing_uv_version + " ", version)
+                    existing_uv_version + " ", version
+                )
             )
 
         return pip_venv

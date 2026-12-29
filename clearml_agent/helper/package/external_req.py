@@ -7,6 +7,7 @@ from ..._vendor.pathlib2 import Path
 from .base import PackageManager
 from .requirements import SimpleSubstitution
 from ..base import safe_furl as furl
+from ..repo import mask_credentials
 
 
 class ExternalRequirements(SimpleSubstitution):
@@ -76,7 +77,7 @@ class ExternalRequirements(SimpleSubstitution):
             # no need to force reinstall, pip will always rebuild if the package comes from git
             # and make sure the required packages are installed (if they are not it will install them)
             if not PackageManager.out_of_scope_install_package(req_line):
-                raise ValueError("Failed installing GIT/HTTPs package \'{}\'".format(req_line))
+                raise ValueError("Failed installing GIT/HTTPs package \'{}\'".format(mask_credentials(req_line)))
 
     @staticmethod
     def _add_vcs_credentials(req, session):
@@ -101,13 +102,12 @@ class ExternalRequirements(SimpleSubstitution):
                 vcs._set_ssh_url()
                 new_req_line = 'git+{}{}'.format(vcs.url_with_auth, fragment)
                 if new_req_line != req_line:
-                    furl_line = furl(new_req_line)
                     print('Replacing original pip vcs \'{}\' with \'{}\''.format(
-                        req_line,
-                        furl_line.set(password='xxxxxx').tostr() if furl_line.password else new_req_line))
+                        mask_credentials(req_line), mask_credentials(new_req_line)))
                     req_line = new_req_line
             except Exception:
-                print('WARNING: Failed parsing pip git install, using original line {}'.format(req_line))
+                print('WARNING: Failed parsing pip git install, using original line {}'.format(
+                    mask_credentials(req_line)))
         return req_line
 
     def replace(self, req):

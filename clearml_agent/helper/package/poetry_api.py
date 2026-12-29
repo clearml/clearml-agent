@@ -7,6 +7,7 @@ import os
 from ..._vendor.pathlib2 import Path
 
 from clearml_agent.definitions import ENV_AGENT_FORCE_POETRY
+from clearml_agent.helper.docker_args import mask_credentials
 from clearml_agent.helper.process import Argv, DEVNULL, check_if_command_exists
 from clearml_agent.session import Session, POETRY
 
@@ -79,7 +80,7 @@ class PoetryConfig:
             argv = Argv("poetry", *args)
         else:
             argv = Argv(self._python, "-m", "poetry", *args)
-        self.log.debug("running: %s", argv)
+        self.log.debug("running: %s", mask_credentials(output=str(argv)))
         return func(argv, **kwargs)
 
     def _config(self, *args, **kwargs):

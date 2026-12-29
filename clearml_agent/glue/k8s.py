@@ -2,7 +2,6 @@ from __future__ import print_function, division, unicode_literals
 
 import base64
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -14,6 +13,7 @@ from copy import deepcopy
 from pathlib import Path
 from pprint import pformat
 from time import sleep, time
+from datetime import datetime, timedelta, timezone
 from typing import Text, List, Callable, Any, Collection, Optional, Union, Iterable, Dict, Tuple, Set
 
 from clearml_agent.commands.events import Events
@@ -22,19 +22,24 @@ from clearml_agent.definitions import (
     ENV_DOCKER_IMAGE,
     ENV_AGENT_GIT_USER,
     ENV_AGENT_GIT_PASS,
+    ENV_AGENT_GIT_HOST,
     ENV_FORCE_SYSTEM_SITE_PACKAGES,
     ENV_AGENT_DEBUG_GET_NEXT_TASK,
 )
 from clearml_agent.errors import APIError, UsageError
-from clearml_agent.glue.errors import GetPodCountError
+from clearml_agent.glue.errors import GetPodCountError, ReenqueueTaskException
 from clearml_agent.glue.utilities import get_path, get_bash_output
 from clearml_agent.glue.pending_pods_daemon import PendingPodsDaemon
 from clearml_agent.helper.base import safe_remove_file
 from clearml_agent.helper.dicts import merge_dicts
+from clearml_agent.helper.docker_args import DockerArgsSanitizer, secret_masking_config, secret_masking_env
+from clearml_agent.helper.hash import md5
 from clearml_agent.helper.process import get_bash_output, stringify_bash_output
 from clearml_agent.helper.resource_monitor import ResourceMonitor
 from clearml_agent.interface.base import ObjectID
 from clearml_agent.backend_api.session import Request
+from clearml_agent.backend_config.defs import CONFIG_FILE_ONLY_KEYS
+from clearml_agent.session import get_config_file_switch
 from clearml_agent.glue.definitions import (
     ENV_START_AGENT_SCRIPT_PATH,
     ENV_DEFAULT_EXECUTION_AGENT_ARGS,
@@ -42,6 +47,8 @@ from clearml_agent.glue.definitions import (
     ENV_POD_USE_IMAGE_ENTRYPOINT,
     ENV_KUBECTL_IGNORE_ERROR,
     ENV_DEFAULT_SCHEDULER_QUEUE_TAGS,
+    ENV_COMPLETED_POD_DELETION_DELAY_MINUTES,
+    ENV_MAX_LAUNCH_ATTEMPTS,
 )
 from .._vendor import pyyaml as yaml
 
@@ -52,8 +59,16 @@ class K8sIntegration(Worker):
     K8S_DEFAULT_NAMESPACE = "clearml"
     AGENT_LABEL = "CLEARML=agent"
     QUEUE_LABEL = "clearml-agent-queue"
+    QUEUE_NAME_LABEL = "clearml-agent-queue-name"
+    PARENT_LABEL = "clearml-parent-task-id"
+    TASK_ID_LABEL = "clearml-task-id"
 
     KUBECTL_APPLY_CMD = "kubectl apply --namespace={namespace} -f"
+
+    # kubectl error when creating a resource would exceed a namespace ResourceQuota. Transient: the resource can be
+    # created once quota usage drops. Not to be confused with "is forbidden: failed quota: <name>: must specify ...",
+    # where the pod spec itself does not satisfy the quota (e.g. missing limits) and retrying cannot help.
+    QUOTA_EXCEEDED_ERROR_RE = re.compile(r"is forbidden: exceeded quota: (?P<details>[^\n]+)")
 
     BASH_INSTALL_SSH_CMD = [
         "(apt-get update -y ; apt-get install -y openssh-server) || "
@@ -90,6 +105,7 @@ class K8sIntegration(Worker):
         '[ ! -z "$CLEARML_AGENT_SKIP_CONTAINER_APT" ] || [ ! -z "$LOCAL_PYTHON" ] || '
         'apt-get install -y python3-pip || dnf install -y python3-pip',
         "[ ! -z $LOCAL_PYTHON ] || export LOCAL_PYTHON=python3",
+        "[ ! -z $CLEARML_AGENT_NO_UPDATE ] || $LOCAL_PYTHON -m pip --version > /dev/null || export LOCAL_PYTHON=$(PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin command -v python3)",
         "rm -f /usr/lib/python3.*/EXTERNALLY-MANAGED",  # remove PEP 668
         "{extra_bash_init_cmd}",
         "[ ! -z $CLEARML_AGENT_NO_UPDATE ] || $LOCAL_PYTHON -m pip install clearml-agent{agent_install_args}",
@@ -121,6 +137,7 @@ class K8sIntegration(Worker):
             pod_name_prefix=None,
             limit_pod_label=None,
             force_system_packages=None,
+            *args,
             **kwargs
     ):
         """
@@ -147,8 +164,12 @@ class K8sIntegration(Worker):
         :param str extra_bash_init_script: Additional bash script to run before starting the Task inside the container
         :param str namespace: K8S namespace to be used when creating the new pods (default: clearml)
         :param int max_pods_limit: Maximum number of pods that K8S glue can run at the same time
+        :param str pod_name_prefix: Define pod name prefix for k8s (default: clearml-id-)
+        :param str limit_pod_label: Define limit pod label for k8s (default: ai.allegro.agent.serial=pod-{pod_number})
+        :param bool force_system_packages: true when running tasks in containers (i.e. docker mode or k8s glue).
+            (default: true)
         """
-        super(K8sIntegration, self).__init__()
+        super(K8sIntegration, self).__init__(*args, **kwargs)
         self.kind = os.environ.get("CLEARML_K8S_GLUE_KIND", "pod").strip().lower()
         if self.kind not in self.SUPPORTED_KIND:
             raise UsageError(f"Kind '{self.kind}' not supported (expected {','.join(self.SUPPORTED_KIND)})")
@@ -208,6 +229,8 @@ class K8sIntegration(Worker):
         self._min_cleanup_interval_per_ns_sec = 1.0
         self._last_pod_cleanup_per_ns = defaultdict(lambda: 0.)
 
+        self._update_execution_queue_when_enqueueing_to_pending_queue = self._session.feature_set == "basic"
+
         self._server_supports_same_state_transition = (
                 self._session.feature_set != "basic" and self._session.check_min_server_version("3.22.3")
         )
@@ -215,6 +238,15 @@ class K8sIntegration(Worker):
         self.ignore_kubectl_errors_re = (
             re.compile(ENV_KUBECTL_IGNORE_ERROR.get()) if ENV_KUBECTL_IGNORE_ERROR.get() else None
         )
+
+        # Last re-enqueue reason logged to each task that is waiting to be launched (see _report_reenqueued_task)
+        self._reenqueued_tasks_msgs = {}  # type: Dict[str, str]
+        # Task that can be re-enqueued if launching it fails (see run_tasks_loop): set by run_one_task when it starts
+        # and cleared right before it applies the task's resources. A run_one_task that never sets it (e.g. a
+        # subclass with its own) gets failures raised as before, rather than re-enqueued and possibly run twice
+        self._reenqueue_on_failure_task_id = None  # type: Optional[str]
+        # Failed launch attempts of each task (see ENV_MAX_LAUNCH_ATTEMPTS)
+        self._launch_failures = {}  # type: Dict[str, int]
 
     @property
     def agent_label(self):
@@ -322,7 +354,7 @@ class K8sIntegration(Worker):
             return self.AGENT_LABEL
 
         if not self._agent_label:
-            h = hashlib.md5()
+            h = md5()
             h.update(str(self.worker_id).encode('utf-8'))
             self._agent_label = '{}-{}'.format(self.AGENT_LABEL, h.hexdigest()[:8])
 
@@ -399,25 +431,28 @@ class K8sIntegration(Worker):
         except Exception as ex:
             self.log.warning('Failed parsing kubectl output:\n{}\nEx: {}'.format(output, ex))
 
-    def get_pods_for_jobs(self, job_condition: str = None, pod_filters: List[str] = None, debug_msg: str = None):
+    def get_pods_for_jobs(
+        self, job_condition: str = None, pod_filters: List[str] = None, debug_msg: str = None, ns: str = None
+    ):
         # Use metadata.uid so job related pods can be found filterin g following list with this param
         controller_uids = self.get_jobs_info(
-            "metadata.uid", condition=job_condition, debug_msg=debug_msg
+            "metadata.uid", condition=job_condition, namespace=ns, debug_msg=debug_msg
         )
         if not controller_uids:
             # No pods were found for these jobs
             return []
-        pods = self.get_pods(filters=pod_filters, debug_msg=debug_msg)
+        pods = self.get_pods(filters=pod_filters, debug_msg=debug_msg, ns=ns)
         return [
             pod for pod in pods
             if get_path(pod, "metadata", "labels", "controller-uid") in controller_uids
         ]
 
-    def get_pods(self, filters: List[str] = None, debug_msg: str = None):
+    def get_pods(self, filters: List[str] = None, debug_msg: str = None, ns: str = None):
         kubectl_cmd = self.get_kubectl_command(
             "get pods",
             filters=filters,
             labels=False if self.using_jobs else None,
+            ns=ns,
         )
         if debug_msg:
             self.log.debug(debug_msg.format(cmd=kubectl_cmd))
@@ -458,10 +493,32 @@ class K8sIntegration(Worker):
     def get_default_docker_image(self, session, queue: str) -> str:
         return str(ENV_DOCKER_IMAGE.get() or session.config.get("agent.default_docker.image", "nvidia/cuda"))
 
+    def _get_extra_task_config(self):
+        git_user = ENV_AGENT_GIT_USER.get() or self._session.config.get("agent.git_user", None)
+        git_pass = ENV_AGENT_GIT_PASS.get() or self._session.config.get("agent.git_pass", None)
+        git_host = ENV_AGENT_GIT_HOST.get() or self._session.config.get("agent.git_host", None)
+        git_section = self._session.config.get("agent.git", None)
+        return [
+            'agent.package_manager.system_site_packages: true' if self._force_system_site_packages else '',
+            'agent.git_user: "{}"'.format(git_user) if git_user else '',
+            'agent.git_pass: "{}"'.format(git_pass) if git_pass else '',
+            'agent.git_host: "{}"'.format(git_host) if git_host else '',
+            'agent.git: {}'.format(json.dumps(git_section)) if git_section else '',
+        ] + [
+            # the values this glue uses: the end of ~/clearml.conf wins over the image's configuration files
+            '{}: {}'.format(key, json.dumps(get_config_file_switch(session=self._session, key=key)))
+            for key in CONFIG_FILE_ONLY_KEYS
+        ] + [
+            # and at least the masking this glue uses, set in its configuration, vaults or environment
+            '{}: {}'.format(key, json.dumps(value)) for key, value in secret_masking_config().items()
+        ]
+
     def run_one_task(self, queue: Text, task_id: Text, worker_args=None, task_session=None, **_):
+        # Nothing is created for the task until it is applied below: a failure until then re-enqueues it
+        self._reenqueue_on_failure_task_id = task_id
         print('Pulling task {} launching on kubernetes cluster'.format(task_id))
         session = task_session or self._session
-        task_data = session.api_client.tasks.get_all(id=[task_id])[0]
+        task_data = session.get(service="tasks", action="get_all", version="2.13", id=[task_id])['tasks'][0]
 
         # push task into the k8s queue, so we have visibility on pending tasks in the k8s scheduler
         if self._is_same_tenant(task_session):
@@ -485,7 +542,7 @@ class K8sIntegration(Worker):
                             "task": task_id,
                             "queue": self.k8s_pending_queue_id,
                             "status_reason": "k8s pending scheduler",
-                            "update_execution_queue": False,
+                            "update_execution_queue": self._update_execution_queue_when_enqueueing_to_pending_queue,
                         }
                     )
                     if res.ok:
@@ -508,25 +565,24 @@ class K8sIntegration(Worker):
             except Exception as e:
                 self.log.error("ERROR: Could not push back task [{}] to k8s pending queue {} [{}], error: {}".format(
                     task_id, self.k8s_pending_queue_name, self.k8s_pending_queue_id, e))
-                return
+                # the task was already pulled from its queue: re-enqueued by run_tasks_loop, not left in no queue
+                raise
 
         container = get_task_container(session, task_id)
         if not container.get('image'):
             container['image'] = self.get_default_docker_image(session, queue)
-            container['arguments'] = session.config.get("agent.default_docker.arguments", None)
+            if not container.get('arguments'):
+                container['arguments'] = session.config.get("agent.default_docker.arguments", None)
             set_task_container(
-                session, task_id, docker_image=container['image'], docker_arguments=container['arguments']
+                session, task_id,
+                docker_image=container.get("image"),
+                docker_arguments=container.get("arguments"),
+                docker_bash_script=container.get("setup_shell_script"),
+                dont_hide_keys=DockerArgsSanitizer.get_dont_hide_keys(session=self._session),
             )
 
         # get the clearml.conf encoded file, make sure we use system packages!
-
-        git_user = ENV_AGENT_GIT_USER.get() or self._session.config.get("agent.git_user", None)
-        git_pass = ENV_AGENT_GIT_PASS.get() or self._session.config.get("agent.git_pass", None)
-        extra_config_values = [
-            'agent.package_manager.system_site_packages: true' if self._force_system_site_packages else '',
-            'agent.git_user: "{}"'.format(git_user) if git_user else '',
-            'agent.git_pass: "{}"'.format(git_pass) if git_pass else '',
-        ]
+        extra_config_values = self._get_extra_task_config()
 
         # noinspection PyProtectedMember
         config_content = (
@@ -643,6 +699,8 @@ class K8sIntegration(Worker):
 
         pod_name = self.pod_name_prefix + str(task_id)
 
+        # From here on resources may be created for the task, an unexpected failure must not re-enqueue it
+        self._reenqueue_on_failure_task_id = None
         self.apply_template_and_handle_result(
             pod_name=pod_name,
             clearml_conf_create_script=clearml_conf_create_script,
@@ -700,10 +758,19 @@ class K8sIntegration(Worker):
             namespace=namespace,
             task_token=task_session.token.encode("ascii") if task_session else None,
             base_spec=base_spec,
+            task_data=task_data,
         )
 
         print('kubectl output:\n{}\n{}'.format(error, output))
         if error:
+            quota_exceeded = self.QUOTA_EXCEEDED_ERROR_RE.search(error)
+            if quota_exceeded:
+                # Same as the in-tree controllers (Deployment, Job): wait for quota instead of failing the task
+                raise ReenqueueTaskException(
+                    "Kubernetes ResourceQuota exceeded ({}). Task will be retried once quota is available".format(
+                        quota_exceeded.group("details").strip()
+                    )
+                )
             if self.ignore_kubectl_errors_re and self.ignore_kubectl_errors_re.match(error):
                 print(f"Ignoring error due to {ENV_KUBECTL_IGNORE_ERROR.key}")
             else:
@@ -723,9 +790,8 @@ class K8sIntegration(Worker):
         )
 
     def _set_task_failed_while_applying(self, session, task_id: str, error: str):
-        send_log = "Running kubectl encountered an error: {}".format(error)
-        self.log.error(send_log)
-        self.send_logs(task_id, send_log.splitlines())
+        self.log.error(error)
+        self.send_logs(task_id, error.splitlines())
 
         # Make sure to remove the task from our k8s pending queue
         self._session.api_client.queues.remove_task(
@@ -734,6 +800,31 @@ class K8sIntegration(Worker):
         )
         # Set task as failed
         session.api_client.tasks.failed(task_id, force=True)
+
+    def _set_task_failed_owner_login(self, task_id: str, task_user: str, error: str):
+        # The task was already popped from its queue, so fail it (instead of leaving it queued forever) and tell
+        # the user why. We have no task session here, so use the agent's own session (best-effort, each call alone).
+        send_log = (
+            "ERROR: The agent could not run this task as its owner (user {}). Server response: {}. "
+            "The agent runs tasks with their owner's credentials (--use-owner-token), but the task's current user "
+            "can't be impersonated, for example because the owner is an internal admin. "
+            "Try running the task from a regular user.".format(task_user, error)
+        )
+        self.send_logs(task_id, [send_log + "\n"])
+        try:
+            self._session.get(
+                service='tasks',
+                action='failed',
+                json={
+                    "task": task_id,
+                    "force": True,
+                    "status_reason": "Agent could not log in as the task owner",
+                    "status_message": error,
+                },
+                method=Request.def_method,
+            )
+        except Exception as ex:
+            self.log.warning('Failed setting task {} to status "failed": {}'.format(task_id, ex))
 
     def set_task_info(
             self, task_id: str, task_session, task_data, queue_name: str, ports_mode: bool, pod_number, pod_count
@@ -804,10 +895,16 @@ class K8sIntegration(Worker):
             print(f"ERROR: Failed getting runtime properties for task {task_id}: {ex}")
 
     def _get_pod_labels(self, queue, queue_name, task_data):
+        labels = {
+            self.QUEUE_LABEL: self._safe_k8s_label_value(queue),
+            self.QUEUE_NAME_LABEL: self._safe_k8s_label_value(queue_name),
+            self.PARENT_LABEL: (task_data or {}).get("parent", ""),
+            self.TASK_ID_LABEL: (task_data or {}).get("id", "")
+        }
+
         return [
             self._get_agent_label(),
-            "{}={}".format(self.QUEUE_LABEL, self._safe_k8s_label_value(queue)),
-            "{}-name={}".format(self.QUEUE_LABEL, self._safe_k8s_label_value(queue_name))
+            *(f"{label}={value}" for label, value in labels.items() if value)
         ]
 
     def _get_docker_args(self, docker_args, flags, target=None, convert=None):
@@ -839,9 +936,46 @@ class K8sIntegration(Worker):
     def get_task_worker_id(self, template, task_id, pod_name, namespace, queue):
         return f"{self.worker_id}:{task_id}"
 
+    def use_image_entrypoint(self, queue: str, task_id: str, docker_image: str, task_data: dict = None) -> bool:
+        return ENV_POD_USE_IMAGE_ENTRYPOINT.get()
+
+    def _create_bash_script_for_container(self, task_id, docker_bash, clearml_conf_create_script):
+        # Create bash script for container and
+        container_bash_script = [self.container_bash_script] if isinstance(self.container_bash_script, str) \
+            else self.container_bash_script
+
+        extra_docker_bash_script = '\n'.join(self._session.config.get("agent.extra_docker_shell_script", None) or [])
+        if docker_bash:
+            extra_docker_bash_script += '\n' + str(docker_bash) + '\n'
+
+        script_encoded = '\n'.join(
+            ['#!/bin/bash', ] +
+            [line.format(extra_bash_init_cmd=self.extra_bash_init_script or '',
+                         task_id=task_id,
+                         extra_docker_bash_script=extra_docker_bash_script,
+                         default_execution_agent_args=ENV_DEFAULT_EXECUTION_AGENT_ARGS.get(),
+                         agent_install_args=ENV_POD_AGENT_INSTALL_ARGS.get())
+             for line in container_bash_script])
+
+        start_agent_script_path = ENV_START_AGENT_SCRIPT_PATH.get() or "~/__start_agent__.sh"
+
+        extra_bash_commands = list(clearml_conf_create_script or [])
+
+        extra_bash_commands.append(
+            "echo '{content}' | base64 --decode >> {script_path} ; /bin/bash {script_path}".format(
+                content=base64.b64encode(
+                    script_encoded.encode('utf-8')
+                ).decode('ascii'),
+                script_path=start_agent_script_path
+            )
+        )
+
+        return extra_bash_commands, {}
+
     def _create_template_container(
-        self, pod_name: str, task_id: str, docker_image: str, docker_args: List[str],
-        docker_bash: str, clearml_conf_create_script: List[str], task_worker_id: str, task_token: str = None
+        self, pod_name: str, task_id: str, docker_image: str, docker_args: List[str], queue: str,
+        docker_bash: str, clearml_conf_create_script: List[str], task_worker_id: str, task_token: str = None,
+        task_data: dict = None
     ) -> dict:
         container = self._get_docker_args(
             docker_args,
@@ -862,7 +996,7 @@ class K8sIntegration(Worker):
         # Set worker ID
         add_or_update_env_var('CLEARML_WORKER_ID', task_worker_id)
 
-        if ENV_POD_USE_IMAGE_ENTRYPOINT.get():
+        if self.use_image_entrypoint(queue=queue, task_id=task_id, docker_image=docker_image, task_data=task_data):
             # Don't add a cmd and args, just the image
 
             # Add the task ID and token since we need it (it's usually in the init script passed to us
@@ -870,40 +1004,19 @@ class K8sIntegration(Worker):
             if task_token:
                 # TODO: find a way to base64 encode the token
                 add_or_update_env_var('CLEARML_AUTH_TOKEN', task_token)
+            # the agent the image runs (an app image's entrypoint runs `clearml_agent execute`) gets no configuration
+            # file from the glue: at least the masking this glue uses, over the task's own variables of these names
+            for name, value in secret_masking_env().items():
+                add_or_update_env_var(name, value)
 
             return self._merge_containers(
                 container, dict(name=pod_name, image=docker_image)
             )
 
-        # Create bash script for container and
-        container_bash_script = [self.container_bash_script] if isinstance(self.container_bash_script, str) \
-            else self.container_bash_script
+        extra_bash_commands, extra_envs = self._create_bash_script_for_container(task_id, docker_bash, clearml_conf_create_script)
 
-        extra_docker_bash_script = '\n'.join(self._session.config.get("agent.extra_docker_shell_script", None) or [])
-        if docker_bash:
-            extra_docker_bash_script += '\n' + str(docker_bash) + '\n'
-
-        script_encoded = '\n'.join(
-            ['#!/bin/bash', ] +
-            [line.format(extra_bash_init_cmd=self.extra_bash_init_script or '',
-                         task_id=task_id,
-                         extra_docker_bash_script=extra_docker_bash_script,
-                         default_execution_agent_args=ENV_DEFAULT_EXECUTION_AGENT_ARGS.get(),
-                         agent_install_args=ENV_POD_AGENT_INSTALL_ARGS.get())
-             for line in container_bash_script])
-
-        extra_bash_commands = list(clearml_conf_create_script or [])
-
-        start_agent_script_path = ENV_START_AGENT_SCRIPT_PATH.get() or "~/__start_agent__.sh"
-
-        extra_bash_commands.append(
-            "echo '{content}' | base64 --decode >> {script_path} ; /bin/bash {script_path}".format(
-                content=base64.b64encode(
-                    script_encoded.encode('ascii')
-                ).decode('ascii'),
-                script_path=start_agent_script_path
-            )
-        )
+        for extra_env_name, extra_env_value in extra_envs.items():
+            add_or_update_env_var(extra_env_name, extra_env_value)
 
         # Notice: we always leave with exit code 0, so pods are never restarted
         return self._merge_containers(
@@ -928,6 +1041,7 @@ class K8sIntegration(Worker):
         pod_number=None,
         task_token=None,
         base_spec: dict = None,  # base values for the spec (might be overridden)
+        task_data: dict = None,
     ):
         if "apiVersion" not in template:
             template["apiVersion"] = "batch/v1" if self.using_jobs else "v1"
@@ -979,6 +1093,8 @@ class K8sIntegration(Worker):
             clearml_conf_create_script=clearml_conf_create_script,
             task_worker_id=task_worker_id,
             task_token=task_token,
+            queue=queue,
+            task_data=task_data,
         )
 
         if containers:
@@ -993,7 +1109,7 @@ class K8sIntegration(Worker):
         fp, yaml_file = tempfile.mkstemp(prefix='clearml_k8stmpl_', suffix='.yml')
         os.close(fp)
         with open(yaml_file, 'wt') as f:
-            yaml.dump(template, f)
+            yaml.dump(dict(template), f)
 
         self.log.debug("Applying template:\n{}".format(pformat(template, indent=2)))
 
@@ -1013,11 +1129,40 @@ class K8sIntegration(Worker):
             process = subprocess.Popen(kubectl_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             output, error = process.communicate()
         except Exception as ex:
-            return None, str(ex), None
+            return None, self._redact_secrets(str(ex), task_token), None
         finally:
             safe_remove_file(yaml_file)
 
-        return stringify_bash_output(output), stringify_bash_output(error), pod_name
+        output = self._redact_secrets(stringify_bash_output(output), task_token)
+        error = self._redact_secrets(stringify_bash_output(error), task_token)
+        return output, error, pod_name
+
+    @staticmethod
+    def _redact_secrets(text, task_token):
+        """
+        Remove sensitive values from kubectl output/error before it is logged locally or sent to the UI.
+
+        kubectl (and admission webhooks/policy engines) can echo the submitted object back on failure. The
+        applied pod spec embeds several secrets that would then reach whoever can see the task console:
+          * the user auth token, as a plaintext CLEARML_AUTH_TOKEN env var (image-entrypoint path);
+          * base64 blobs injected into the container init as `echo '<blob>' | base64 --decode`, covering the
+            clearml.conf (API access key + secret), the token, and the start-agent / bootstrap scripts (which
+            in turn inline extra_bash_init_script / extra_docker_shell_script / task docker_bash).
+        Redact the token by value and every `echo '<blob>' | base64` blob by pattern (source-agnostic).
+        """
+        if not text:
+            return text
+
+        if task_token:
+            token = task_token.decode("ascii") if isinstance(task_token, bytes) else str(task_token)
+            for secret in (token, base64.b64encode(token.encode("ascii")).decode("ascii")):
+                if secret:
+                    text = text.replace(secret, "<REDACTED>")
+
+        # Redact any base64 blob the agent injects via `echo '<blob>' | base64 [--decode]`, regardless of which
+        # code path built it (clearml.conf, token, __start_agent__.sh, enterprise bootstrap script).
+        text = re.sub(r"(echo ')[A-Za-z0-9+/=]{16,}(' *\| *base64)", r"\1<REDACTED>\2", text)
+        return text
 
     def _process_bash_lines_response(self, bash_cmd: str, raise_error=True):
         res = get_bash_output(bash_cmd, raise_error=raise_error)
@@ -1043,58 +1188,159 @@ class K8sIntegration(Worker):
         self.log.debug(" - deleted pods %s", ", ".join(lines))
         return lines
 
-    def _delete_jobs_by_names(self, names_to_ns: Dict[str, str], msg: str = None) -> List[str]:
-        if not names_to_ns:
+    def _delete_jobs_by_names(self, names: List[str], namespace: str, msg: str = None) -> List[str]:
+        if not names:
             return []
-        ns_to_names = defaultdict(list)
-        for name, ns in names_to_ns.items():
-            ns_to_names[ns].append(name)
-
-        results = []
-        for ns, names in ns_to_names.items():
-            kubectl_cmd = "kubectl delete job --namespace={ns} --output=name {names}".format(
-                ns=ns, names=" ".join(names)
-            )
-            self.log.debug("Deleting jobs {}: {}".format(
-                msg or "", kubectl_cmd
-            ))
-            lines = self._process_bash_lines_response(kubectl_cmd)
-            if not lines:
-                continue
+        kubectl_cmd = "kubectl delete job --namespace={ns} --output=name {names}".format(
+            ns=namespace, names=" ".join(names)
+        )
+        self.log.debug("Deleting jobs {}: {}".format(msg or "", kubectl_cmd))
+        lines = self._process_bash_lines_response(kubectl_cmd)
+        if lines:
             self.log.debug(" - deleted jobs %s", ", ".join(lines))
-            results.extend(lines)
-        return results
+        return lines
+
+    @staticmethod
+    def _pod_completion_time(pod) -> Optional[datetime]:
+        """Return the latest container terminated.finishedAt from a pod (incl. init containers), or None."""
+        statuses = list(get_path(pod, "status", "containerStatuses") or [])
+        statuses += list(get_path(pod, "status", "initContainerStatuses") or [])
+        finished_times = []
+        for s in statuses:
+            finished_at = get_path(s, "state", "terminated", "finishedAt")
+            if not finished_at:
+                continue
+            try:
+                finished_times.append(datetime.fromisoformat(finished_at.replace("Z", "+00:00")))
+            except Exception:
+                continue
+        return max(finished_times) if finished_times else None
+
+    @staticmethod
+    def _is_disrupted_pod(pod) -> bool:
+        """True if the pod was deleted or evicted (e.g. its node was reclaimed) rather than failing on its own"""
+        if get_path(pod, "metadata", "deletionTimestamp"):
+            return True
+        return any(
+            c.get("type") == "DisruptionTarget" and c.get("status") == "True"
+            for c in get_path(pod, "status", "conditions") or []
+        )
+
+    def _delete_pods_by_names(self, names: List[str], namespace: str, msg: str = None) -> List[str]:
+        if not names:
+            return []
+        kubectl_cmd = "kubectl delete pod --namespace={ns} --output=name {names}".format(
+            ns=namespace, names=" ".join(names)
+        )
+        self.log.debug("Deleting pods {}: {}".format(msg or "", kubectl_cmd))
+        lines = self._process_bash_lines_response(kubectl_cmd)
+        if lines:
+            self.log.debug(" - deleted pods %s", ", ".join(lines))
+        return lines
+
+    def _get_completed_jobs_with_completion_time(self, namespace=None, debug_msg: str = None) \
+            -> List[Tuple[str, str, Optional[str]]]:
+        """
+        Return a list of (job_name, namespace, completion_time_iso_or_None) for jobs with status.succeeded==1.
+        """
+        output_format = (
+            "jsonpath='{range .items[?(@.status.succeeded==1)]}"
+            "{@.metadata.name}|{@.metadata.namespace}|{@.status.completionTime}{\"\\n\"}{end}'"
+        )
+        kubectl_cmd = self.get_kubectl_command("get job", output=output_format, ns=namespace)
+        if debug_msg:
+            self.log.debug(debug_msg.format(cmd=kubectl_cmd))
+        output = stringify_bash_output(get_bash_output(kubectl_cmd))
+        output = output.strip().strip("'")
+        result = []
+        for line in output.splitlines():
+            parts = line.strip().split("|")
+            if len(parts) < 2 or not parts[0]:
+                continue
+            name = parts[0]
+            ns = parts[1]
+            completion = parts[2] if len(parts) > 2 and parts[2] else None
+            result.append((name, ns, completion))
+        return result
 
     def _delete_completed_or_failed_pods(self, namespace, msg: str = None):
-        if not self.using_jobs:
-            return self._delete_pods(
-                selectors=["status.phase!=Pending", "status.phase!=Running"], namespace=namespace, msg=msg
-            )
+        delay_minutes = ENV_COMPLETED_POD_DELETION_DELAY_MINUTES.get()
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=delay_minutes)) if delay_minutes > 0 else None
 
-        job_names_to_delete = {}
+        if not self.using_jobs:
+            if cutoff is None:
+                return self._delete_pods(
+                    selectors=["status.phase!=Pending", "status.phase!=Running"], namespace=namespace, msg=msg
+                )
+            # Delay enabled: list candidates, filter by completion time, delete by name.
+            pods = self.get_pods(
+                filters=["status.phase!=Pending", "status.phase!=Running"],
+                debug_msg="Listing completed/failed pods (delay enabled): {cmd}",
+                ns=namespace,
+            ) or []
+            names = []
+            for pod in pods:
+                pod_name = get_path(pod, "metadata", "name")
+                if not pod_name:
+                    continue
+                completion = self._pod_completion_time(pod)
+                if completion is None:
+                    # No completion timestamp yet; defer to a later cycle.
+                    continue
+                if completion <= cutoff:
+                    names.append(pod_name)
+            return self._delete_pods_by_names(names=names, namespace=namespace, msg=msg)
+
+        job_names_to_delete = set()
 
         # locate failed pods for jobs
         failed_pods = self.get_pods_for_jobs(
             job_condition="status.active=1",
             pod_filters=["status.phase!=Pending", "status.phase!=Running", "status.phase!=Terminating"],
-            debug_msg="Deleting failed pods: {cmd}"
-        )
-        if failed_pods:
-            job_names_to_delete = {
-                get_path(pod, "metadata", "labels", "job-name"): get_path(pod, "metadata", "namespace")
-                for pod in failed_pods
-                if get_path(pod, "metadata", "labels", "job-name")
-            }
+            debug_msg="Deleting failed pods: {cmd}",
+            ns=namespace,
+        ) or []
+        for pod in failed_pods:
+            job_name = get_path(pod, "metadata", "labels", "job-name")
+            if not job_name:
+                continue
+            if self._is_disrupted_pod(pod):
+                # The job replaces a disrupted pod, and the pending pods daemon reports the task as pending
+                # until the replacement runs. Deleting the job here would leave the task queued with no pod.
+                continue
+            if cutoff is not None:
+                completion = self._pod_completion_time(pod)
+                if completion is None or completion > cutoff:
+                    # No completion timestamp yet, or not aged enough; defer to a later cycle.
+                    continue
+            job_names_to_delete.add(job_name)
+        if job_names_to_delete:
             self.log.debug(f" - found jobs with failed pods: {' '.join(job_names_to_delete)}")
 
-        completed_job_names = self.get_jobs_info(
-            "metadata.name", condition="status.succeeded=1", namespace=namespace, debug_msg=msg
-        )
+        if cutoff is None:
+            completed_job_names = list(self.get_jobs_info(
+                "metadata.name", condition="status.succeeded=1", namespace=namespace, debug_msg=msg
+            ) or {})
+        else:
+            completed_job_names = []
+            for name, _ns, completion_str in self._get_completed_jobs_with_completion_time(
+                namespace=namespace, debug_msg=msg
+            ):
+                if not completion_str:
+                    # No completionTime yet; defer.
+                    continue
+                try:
+                    completion = datetime.fromisoformat(completion_str.replace("Z", "+00:00"))
+                except Exception:
+                    continue
+                if completion <= cutoff:
+                    completed_job_names.append(name)
+
         if completed_job_names:
             self.log.debug(f" - found completed jobs: {' '.join(completed_job_names)}")
             job_names_to_delete.update(completed_job_names)
 
-        return self._delete_jobs_by_names(names_to_ns=job_names_to_delete, msg=msg)
+        return self._delete_jobs_by_names(names=list(job_names_to_delete), namespace=namespace, msg=msg)
 
     def _cleanup_old_pods(self, namespaces, extra_msg=None):
         # type: (Iterable[str], Optional[str]) -> Dict[str, List[str]]
@@ -1125,21 +1371,33 @@ class K8sIntegration(Worker):
                 result = self._session.get(
                     service='tasks',
                     action='get_all',
-                    json={"id": task_ids, "status": ["in_progress", "queued"], "only_fields": ["id", "status", "status_reason"]},
+                    json={"id": task_ids, "status": ["in_progress", "queued"], "only_fields": ["id", "status", "status_reason", "last_change"]},
                     method=Request.def_method,
                 )
                 tasks_to_abort = result["tasks"]
         except Exception as ex:
             self.log.warning('Failed getting running tasks for deleted {}(s): {}'.format(self.kind, ex))
 
+        valid_status = [
+            "pushed back by policy manager",
+            "allocated by policy manager",
+            "k8s pending scheduler"
+        ]
+        
         for task in tasks_to_abort:
             task_id = task.get("id")
             status = task.get("status")
             status_reason = (task.get("status_reason") or "").lower()
+            last_change = task.get("last_change")
+            if isinstance(last_change, str):
+                last_change = datetime.fromisoformat(last_change.replace("Z", "+00:00"))
             if not task_id or not status:
                 self.log.warning('Failed getting task information: id={}, status={}'.format(task_id, status))
                 continue
-            if status == "queued" and "pushed back by policy manager" in status_reason:
+            # only cleanup tasks we can tell are stale
+            if last_change and datetime.now(timezone.utc) - last_change < timedelta(minutes=5):
+                continue
+            if status == "queued" and any(valid_status_entry in status_reason for valid_status_entry in valid_status):
                 # Task was pushed back to policy queue by policy manager, don't touch it
                 continue
             try:
@@ -1231,7 +1489,7 @@ class K8sIntegration(Worker):
                     continue
 
             # iterate over queues (priority style, queues[0] is highest)
-            # print("debug> iterating over queues")
+            # print("debug> iterating over queues in order: {}".format(queues))
             for queue in queues:
                 # delete old completed / failed pods
                 self._cleanup_old_pods(namespaces, extra_msg="Cleanup cycle {cmd}")
@@ -1269,30 +1527,80 @@ class K8sIntegration(Worker):
                             task_company = response["task_info"]["company"]
                         except (KeyError, TypeError, AttributeError):
                             print("Error: cannot retrieve owner user for the task '{}', skipping".format(task_id))
+                            self._fail_task_on_impersonation_failure(task_id=task_id, task_user=None, dequeue=True)
                             continue
 
-                        task_session = self.get_task_session(task_user, task_company)
-                        if not task_session:
+                        try:
+                            task_session = self.get_task_session(
+                                task_user, task_company, self._session, raise_error=True
+                            )
+                        except APIError as ex:
                             print(
-                                "Error: Could not login as the user '{}' for the task '{}', skipping".format(
-                                    task_user, task_id
+                                "Error: Could not login as the user '{}' for the task '{}', skipping: {}".format(
+                                    task_user, task_id, ex.message
                                 )
                             )
+                            self._set_task_failed_owner_login(task_id, task_user, ex.message)
                             continue
 
-                    events_service.send_log_events(
-                        self.worker_id,
-                        task_id=task_id,
-                        lines="task {} pulled from {} by worker {}".format(
-                            task_id, queue, self.worker_id
-                        ),
-                        level="INFO",
-                        session=task_session,
-                    )
+                    if task_id not in self._reenqueued_tasks_msgs:
+                        # a task waiting to be launched is pulled again on every retry, it was already logged
+                        # noinspection PyBroadException
+                        try:
+                            events_service.send_log_events(
+                                self.worker_id,
+                                task_id=task_id,
+                                lines="task {} pulled from {} by worker {}".format(
+                                    task_id, queue, self.worker_id
+                                ),
+                                level="INFO",
+                                session=task_session,
+                            )
+                        except Exception as ex:
+                            # Best effort: the task is no longer in its queue, failing here would lose it (e.g. the
+                            # server rate-limits the POST with a 429, which is not retried like GET requests are)
+                            self.log.warning("Failed logging to task {} that it was pulled: {}".format(task_id, ex))
 
                     self.report_monitor(ResourceMonitor.StatusReport(queues=queues, queue=queue, task=task_id))
-                    self.run_one_task(queue, task_id, worker_params, task_session)
-                    self.report_monitor(ResourceMonitor.StatusReport(queues=self.queues))
+                    self._reenqueue_on_failure_task_id = None
+                    reenqueue_reason = None
+                    # a launch failure re-enqueues the task with strict priority, as ReenqueueTaskException does
+                    strict_priority = True
+                    try:
+                        self.run_one_task(queue, task_id, worker_params, task_session)
+                    except ReenqueueTaskException as ex:
+                        reenqueue_reason = str(ex)
+                        strict_priority = ex.strict_priority
+                    except Exception as ex:
+                        if self._reenqueue_on_failure_task_id != task_id:
+                            # resources may already exist for the task, re-enqueueing it could run it twice
+                            raise
+                        # The task was pulled from its queue but nothing was created for it yet: put it back instead
+                        # of losing it (left queued in no queue) when e.g. an API call fails
+                        reenqueue_reason = self._handle_launch_failure(task_id, ex)
+                        if reenqueue_reason is None:
+                            # failed after too many attempts: go on with the other tasks
+                            self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
+                            break
+                    if reenqueue_reason is not None:
+                        if self._re_enqueue_task(queue=queue, task_id=task_id):
+                            self._report_reenqueued_task(task_id, reenqueue_reason)
+                        else:
+                            self._reenqueued_tasks_msgs.pop(task_id, None)
+                            self._launch_failures.pop(task_id, None)
+                        self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
+                        if not strict_priority:
+                            # Go on with the lower priority queues. The task is pulled again on the next pass, which
+                            # starts right away if one of them launches a task, or after the polling interval
+                            continue
+                        # Lower priority queues wait until this task is launched (strict priority). Sleep before
+                        # starting over, the task is back at the front of its queue and is pulled again right away
+                        print("Sleeping for {:.1f} seconds".format(self._polling_interval))
+                        sleep(self._polling_interval)
+                        break
+                    self._reenqueued_tasks_msgs.pop(task_id, None)
+                    self._launch_failures.pop(task_id, None)
+                    self.report_monitor(ResourceMonitor.StatusReport(queues=queues))
                     break
             else:
                 # sleep and retry polling
@@ -1323,6 +1631,153 @@ class K8sIntegration(Worker):
         return get_next_task(
             self._session, queue=queue, get_task_info=get_task_info
         )
+
+    def _remove_from_pending_queue(self, task_id):
+        # noinspection PyBroadException
+        try:
+            self._session.api_client.queues.remove_task(task=task_id, queue=self.k8s_pending_queue_id)
+        except Exception as ex:
+            # the task may not be in the pending queue (e.g. it was never pushed there)
+            self.log.debug("Could not remove task {} from the k8s pending queue: {}".format(task_id, ex))
+
+    def _report_reenqueued_task(self, task_id, msg):
+        msg = "INFO: {}".format(msg)
+        # The task is retried on every polling cycle, only log to the task when the reason changes
+        if self._reenqueued_tasks_msgs.get(task_id) == msg:
+            print(msg)
+            return
+        if len(self._reenqueued_tasks_msgs) > 1000:
+            # forget tasks that were dequeued or launched elsewhere
+            self._reenqueued_tasks_msgs.clear()
+        self._reenqueued_tasks_msgs[task_id] = msg
+        # also prints it
+        self.send_logs(task_id, [msg + "\n"])
+
+    def _handle_launch_failure(self, task_id, ex) -> Optional[str]:
+        """
+        Count a failed attempt at launching a task before any resource was created for it.
+        Returns the reason to re-enqueue it with, or None once it was failed after too many attempts.
+        """
+        error = str(ex)
+        if len(error) > 500:
+            # e.g. an APIError carrying the HTML page of a proxy
+            error = error[:500] + "..."
+        if not error.startswith(type(ex).__name__ + ":"):
+            # e.g. str(APIError) already starts with "APIError:"
+            error = "{}: {}".format(type(ex).__name__, error)
+
+        if len(self._launch_failures) > 1000:
+            # forget tasks that were dequeued or launched elsewhere
+            self._launch_failures.clear()
+        attempts = self._launch_failures.get(task_id, 0) + 1
+        self._launch_failures[task_id] = attempts
+        max_attempts = ENV_MAX_LAUNCH_ATTEMPTS.get()
+        attempts_desc = "{}/{}".format(attempts, max_attempts) if max_attempts > 0 else str(attempts)
+
+        if attempts == 1:
+            # the traceback once, the task is retried every polling cycle
+            self.log.exception("Failed launching task {} (attempt {})".format(task_id, attempts_desc))
+        else:
+            self.log.warning("Failed launching task {} (attempt {}): {}".format(task_id, attempts_desc, error))
+
+        if 0 < max_attempts <= attempts:
+            self._fail_task_after_launch_attempts(task_id, attempts, error)
+            return None
+        return "Failed launching the task ({}). Will retry.".format(error)
+
+    def _fail_task_after_launch_attempts(self, task_id, attempts, error):
+        self._launch_failures.pop(task_id, None)
+        self._reenqueued_tasks_msgs.pop(task_id, None)
+        # the task may have been pushed into the k8s pending queue before failing
+        self._remove_from_pending_queue(task_id)
+
+        status = self._get_task_status(task_id)
+        if status and status != "queued":
+            # e.g. aborted or dequeued by a user meanwhile: leave it as is
+            print("Task {} is {}, not setting it to failed".format(task_id, status))
+            return
+
+        msg = "ERROR: Failed launching the task {} times ({} env var), last error: {}".format(
+            attempts, ENV_MAX_LAUNCH_ATTEMPTS.key, error
+        )
+        self.log.error(msg)
+        self.send_logs(task_id, [msg + "\n"])
+        try:
+            self._session.get(
+                service='tasks',
+                action='failed',
+                json={
+                    "task": task_id,
+                    "force": True,
+                    "status_reason": "failed launching the task",
+                    "status_message": error,
+                },
+                method=Request.def_method,
+            )
+        except Exception as ex:
+            self.log.warning('Failed setting task {} to status "failed": {}'.format(task_id, ex))
+
+    def _get_task_status(self, task_id) -> Optional[str]:
+        # noinspection PyBroadException
+        try:
+            result = self._session.send_request(
+                service='tasks', action='get_all', json={"id": [task_id], "only_fields": ["status"]},
+                method=Request.def_method,
+            )
+            return get_path(result.json(), 'data', 'tasks', 0, 'status') if result.ok else None
+        except Exception as ex:
+            self.log.warning("Failed getting the status of task {}: {}".format(task_id, ex))
+            return None
+
+    def _re_enqueue_task(self, queue, task_id):
+        # run_one_task pushed the task into the k8s pending queue, adding it back to its queue does not remove it
+        self._remove_from_pending_queue(task_id)
+
+        status = self._get_task_status(task_id)
+        if status and status != "queued":
+            # e.g. aborted or dequeued by a user while it was being launched: leave it as is
+            print("Task {} is {}, not re-enqueueing it".format(task_id, status))
+            return False
+
+        request = {'queue': queue, 'task': task_id}
+        result = self._session.send_request(
+            service='queues',
+            action='add_task',
+            version='2.14',
+            json=request,
+            method=Request.def_method,
+        )
+        if not result.ok:
+            send_log = f"ERROR: Could not re-enqueue task {task_id}, error: {result.text}"
+            self.log.error(send_log)
+            self.send_logs(task_id, send_log.splitlines())
+            try:
+                self._session.get(
+                    service='tasks',
+                    action='failed',
+                    json={
+                        "task": task_id,
+                        "force": True,
+                        "status_reason": 'Task could not be re-enqueued',
+                        "status_message": 'Task could not be re-enqueued',
+                    },
+                    method=Request.def_method,
+                )
+            except Exception as exc:
+                self.log.warning('Failed setting task {} to status "{}": {}'.format(task_id, 'failed', exc))
+            return False
+        result = self._session.send_request(
+            service='queues',
+            action='move_task_to_front',
+            version='2.14',
+            json=request,
+            method=Request.def_method,
+        )
+        if not result.ok:
+            send_log = f"ERROR: Could not move task {task_id} to front after re-enqueue, error: {result.text}"
+            self.log.error(send_log)
+            self.send_logs(task_id, send_log.splitlines())
+        return True
 
     def _resolve_template(self, task_session, task_data, queue, task_id):
         if self.template_dict:

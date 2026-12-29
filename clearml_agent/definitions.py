@@ -68,6 +68,37 @@ ENV_AGENT_AUTH_TOKEN = EnvironmentConfig("CLEARML_AUTH_TOKEN")
 ENV_AWS_SECRET_KEY = EnvironmentConfig("AWS_SECRET_ACCESS_KEY")
 ENV_AZURE_ACCOUNT_KEY = EnvironmentConfig("AZURE_STORAGE_KEY")
 
+# --- SNUG env vars -----------------------------------------------------
+# Parent-only operator override of the HOCON master switch.
+ENV_AGENT_SNUG_ENABLED = EnvironmentConfig("CLEARML_AGENT_SNUG_ENABLED", type=bool)
+# Parent-only operator override for the report_usage_events HOCON flag.
+ENV_AGENT_SNUG_REPORT_USAGE_EVENTS = EnvironmentConfig(
+    "CLEARML_AGENT_SNUG_REPORT_USAGE_EVENTS", type=bool
+)
+# Parent-only operator override for the report_task_metrics HOCON flag.
+ENV_AGENT_SNUG_REPORT_TASK_METRICS = EnvironmentConfig(
+    "CLEARML_AGENT_SNUG_REPORT_TASK_METRICS", type=bool
+)
+# Parent-only operator override for the initial call_history mode HOCON value
+# ("off" | "collect" | "dump" | "continuous").
+ENV_AGENT_SNUG_CALL_HISTORY = EnvironmentConfig("CLEARML_AGENT_SNUG_CALL_HISTORY")
+# Parent-only operator override for the app-mode profile selector HOCON value
+# (e.g. "claude_desktop"); empty selects no profile, so the app-mode proxy + SDK
+# wrapping stay off. The claude_desktop app image sets this env to turn app-mode
+# metering on without depending on a vault/config-file value.
+ENV_AGENT_SNUG_APP_MODE = EnvironmentConfig("CLEARML_AGENT_SNUG_APP_MODE")
+# Generic "cli" app-mode inputs (see app_metering._synthesize_cli_profile): the
+# app declares which CLI binary(ies) to wrap and the per-runtime CA-trust recipe,
+# so onboarding a terminal AI CLI is image-only (no agent profile). WRAP_BINS is
+# comma/space-separated basenames; WRAP_KIND is node_bun|rust_ssl_cert|go_ssl_cert.
+ENV_AGENT_SNUG_WRAP_BINS = EnvironmentConfig("CLEARML_AGENT_SNUG_WRAP_BINS")
+ENV_AGENT_SNUG_WRAP_KIND = EnvironmentConfig("CLEARML_AGENT_SNUG_WRAP_KIND")
+# CLEARML_AGENT_SNUG_TASK_METRICS_FIELDS (comma-separated) overrides the
+# task_metrics_fields HOCON list. A list value doesn't fit the scalar
+# ENVIRONMENT_CONFIG mapping, so it is read directly from os.environ in
+# _build_descriptor_dict rather than declared as an EnvironmentConfig here.
+# Parent->child: configures the loaded shim. Set by the executioner per task.
+
 ENVIRONMENT_CONFIG = {
     "api.api_server": EnvironmentConfig(
         "CLEARML_API_HOST",
@@ -97,7 +128,15 @@ ENVIRONMENT_CONFIG = {
     "agent.cuda_version": EnvironmentConfig("CLEARML_CUDA_VERSION", "TRAINS_CUDA_VERSION", "CUDA_VERSION"),
     "agent.cudnn_version": EnvironmentConfig("CLEARML_CUDNN_VERSION", "TRAINS_CUDNN_VERSION", "CUDNN_VERSION"),
     "agent.cpu_only": EnvironmentConfig(names=("CLEARML_CPU_ONLY", "TRAINS_CPU_ONLY", "CPU_ONLY"), type=bool),
-    "agent.crash_on_exception": EnvironmentConfig("CLEAMRL_AGENT_CRASH_ON_EXCEPTION", type=bool),
+    "agent.crash_on_exception": EnvironmentConfig("CLEARML_AGENT_CRASH_ON_EXCEPTION", type=bool),
+    "agent.crash_backoff": EnvironmentConfig("CLEARML_AGENT_CRASH_BACKOFF", type=bool),
+    "agent.snug.enabled": ENV_AGENT_SNUG_ENABLED,
+    "agent.snug.report_usage_events": ENV_AGENT_SNUG_REPORT_USAGE_EVENTS,
+    "agent.snug.report_task_metrics": ENV_AGENT_SNUG_REPORT_TASK_METRICS,
+    "agent.snug.call_history": ENV_AGENT_SNUG_CALL_HISTORY,
+    "agent.snug.app_mode": ENV_AGENT_SNUG_APP_MODE,
+    "agent.snug.wrap_bins": ENV_AGENT_SNUG_WRAP_BINS,
+    "agent.snug.wrap_kind": ENV_AGENT_SNUG_WRAP_KIND,
     "sdk.aws.s3.key": EnvironmentConfig("AWS_ACCESS_KEY_ID"),
     "sdk.aws.s3.secret": ENV_AWS_SECRET_KEY,
     "sdk.aws.s3.region": EnvironmentConfig("AWS_DEFAULT_REGION"),
@@ -146,7 +185,6 @@ TOKEN_EXPIRATION_SECONDS = int(timedelta(days=2).total_seconds())
 
 METADATA_EXTENSION = ".json"
 
-DEFAULT_VENV_UPDATE_URL = "https://raw.githubusercontent.com/Yelp/venv-update/v3.2.4/venv_update.py"
 WORKING_REPOSITORY_DIR = "task_repository"
 WORKING_STANDALONE_DIR = "code"
 DEFAULT_VCS_CACHE = normalize_path(CONFIG_DIR, "vcs-cache")
@@ -162,6 +200,7 @@ ENV_AGENT_FORCE_CODE_DIR = EnvironmentConfig("CLEARML_AGENT_FORCE_CODE_DIR")
 ENV_AGENT_FORCE_EXEC_SCRIPT = EnvironmentConfig("CLEARML_AGENT_FORCE_EXEC_SCRIPT")
 ENV_AGENT_FORCE_POETRY = EnvironmentConfig("CLEARML_AGENT_FORCE_POETRY", type=bool)
 ENV_AGENT_FORCE_UV = EnvironmentConfig("CLEARML_AGENT_FORCE_UV", type=bool)
+ENV_BOOTSTRAP_UV_EXEC = EnvironmentConfig("CLEARML_BOOTSTRAP_UV_EXEC", type=str)
 ENV_AGENT_FORCE_TASK_INIT = EnvironmentConfig("CLEARML_AGENT_FORCE_TASK_INIT", type=bool)
 ENV_DOCKER_SKIP_GPUS_FLAG = EnvironmentConfig("CLEARML_DOCKER_SKIP_GPUS_FLAG", "TRAINS_DOCKER_SKIP_GPUS_FLAG")
 ENV_AGENT_GIT_USER = EnvironmentConfig("CLEARML_AGENT_GIT_USER", "TRAINS_AGENT_GIT_USER")
@@ -186,6 +225,9 @@ ENV_DEBUG_INFO = EnvironmentConfig("CLEARML_AGENT_DEBUG_INFO")
 ENV_CHILD_AGENTS_COUNT_CMD = EnvironmentConfig("CLEARML_AGENT_CHILD_AGENTS_COUNT_CMD")
 ENV_DOCKER_ARGS_FILTERS = EnvironmentConfig("CLEARML_AGENT_DOCKER_ARGS_FILTERS")
 ENV_DOCKER_ARGS_HIDE_ENV = EnvironmentConfig("CLEARML_AGENT_DOCKER_ARGS_HIDE_ENV")
+ENV_DOCKER_ARGS_DONT_HIDE_ENV = EnvironmentConfig("CLEARML_AGENT_DOCKER_ARGS_DONT_HIDE_ENV")
+ENV_HIDE_SECRETS_EXTRA_PATTERNS = EnvironmentConfig("CLEARML_AGENT_HIDE_SECRETS_EXTRA_PATTERNS")
+ENV_HIDE_ALL_VALUES = EnvironmentConfig("CLEARML_AGENT_HIDE_ALL_VALUES")
 ENV_CONFIG_BC_IN_STANDALONE = EnvironmentConfig("CLEARML_AGENT_STANDALONE_CONFIG_BC", type=bool)
 ENV_ABORT_CALLBACK_CMD = EnvironmentConfig("CLEARML_AGENT_ABORT_CALLBACK_CMD")
 ENV_ABORT_CALLBACK_CMD_TIMEOUT = EnvironmentConfig("CLEARML_AGENT_ABORT_CALLBACK_TIMEOUT")
@@ -255,6 +297,18 @@ ENV_TEMP_STDOUT_FILE_DIR = EnvironmentConfig("CLEARML_AGENT_TEMP_STDOUT_FILE_DIR
 ENV_GIT_CLONE_VERBOSE = EnvironmentConfig("CLEARML_AGENT_GIT_CLONE_VERBOSE", type=bool)
 
 ENV_GPU_FRACTIONS = EnvironmentConfig("CLEARML_AGENT_GPU_FRACTIONS")
+
+ENV_QUEUE_POLL_FREQ_SEC = EnvironmentConfig("CLEARML_AGENT_QUEUE_POLL_FREQ_SEC", type=float)
+
+ENV_STATUS_REPORT_FREQ_SEC = EnvironmentConfig("CLEARML_AGENT_STATUS_REPORT_FREQ_SEC", type=float)
+
+ENV_SSH_URL_REPLACEMENT_SCHEME = EnvironmentConfig("CLEARML_AGENT_SSH_URL_REPLACEMENT_SCHEME")
+
+ENV_AGENT_GIT_USE_MS_ENTRA_TOKEN = EnvironmentConfig("CLEARML_AGENT_GIT_USE_MS_ENTRA_TOKEN", type=bool)
+"""Use Azure MS Entra Token for authentication. Azure token will be taken from the git password setting"""
+
+ENV_AGENT_GIT_USE_AZURE_PAT = EnvironmentConfig("CLEARML_AGENT_GIT_USE_AZURE_PAT", type=bool)
+"""Use AzurePersonal Access Token (PAT). Azure PAT will be taken from the git password setting"""
 
 
 class FileBuffering(IntEnum):

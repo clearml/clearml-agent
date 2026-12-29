@@ -14,12 +14,12 @@ from time import sleep
 from typing import Union, Text, Sequence, Any, TypeVar, Callable
 
 import psutil
-from .._vendor.furl import furl
 from .._vendor.pathlib2 import Path
 
 from .._vendor import six
 from clearml_agent.definitions import PROGRAM_NAME, CONFIG_FILE
 from clearml_agent.helper.base import bash_c, is_windows_platform, select_for_platform, chain_map
+from clearml_agent.helper.docker_args import mask_credentials
 
 PathLike = Union[Text, Path]
 
@@ -81,7 +81,7 @@ def terminate_process(pid, timeout=10., ignore_zombie=True, include_children=Fal
         return True
 
 
-def kill_all_child_processes(pid=None, include_parent=True):
+def kill_all_child_processes(pid=None, include_parent=True, debug=False):
     # get current process if pid not provided
     if not pid:
         pid = os.getpid()
@@ -91,7 +91,8 @@ def kill_all_child_processes(pid=None, include_parent=True):
         parent = psutil.Process(pid)
     except psutil.Error as ex:
         # could not find process id
-        print("ERROR: could not find process id {}: {}".format(pid, ex))
+        if debug:
+            print("WARNING: could not find process id {}: {}".format(pid, ex))
         return
     for child in parent.children(recursive=True):
         try:
@@ -210,8 +211,12 @@ class Executable(object):
         try:
             yield
         except subprocess.CalledProcessError as e:
-            if censor_password:
-                e.cmd = [furl(word).remove(password=True).tostr() for word in e.cmd]
+            # the error text ends up in the task log, and the command may hold credentials in a URL
+            # (a pip index, a git requirement), so they are masked regardless of censor_password
+            if isinstance(e.cmd, (list, tuple)):
+                e.cmd = [mask_credentials(str(word)) for word in e.cmd]
+            else:
+                e.cmd = mask_credentials(e.cmd)
 
             if e.output and not isinstance(e.output, six.text_type):
                 e.output = e.output.decode()
@@ -248,8 +253,15 @@ class Argv(Executable):
             return self.ARGV_SEPARATOR.join(map(double_quote, self))
         return self.ARGV_SEPARATOR.join(map(quote, self))
 
+    def update_envs(self, envs):
+        if not envs:
+            return
+        if not self._env:
+            self._env = dict()
+        self._env.update(copy(envs))
+
     def call_subprocess(self, func, censor_password=False, *args, **kwargs):
-        self._log.debug("running: %s: %s", func.__name__, list(self))
+        self._log.debug("running: %s: %s", func.__name__, mask_credentials(output=str(list(self))))
         if self._env:
             env = copy(self._env)
             kwargs = copy(kwargs)
@@ -352,6 +364,13 @@ class CommandSequence(Executable):
 
         return tuple(map(safe_get_argv, self.commands))
 
+    def update_envs(self, envs):
+        if not envs:
+            return
+        for command in self.commands:
+            if isinstance(command, Argv):
+                command.update_envs(envs)
+
     def serialize(self):
         def intersperse(delimiter, seq):
             return islice(chain.from_iterable(zip(repeat(delimiter), seq)), 1, None)
@@ -411,12 +430,14 @@ class WorkerParams(object):
         optimization=0,
         debug=False,
         trace=False,
+        program_invocation=None,
     ):
         self.trace = trace
         self.log_level = log_level
         self.optimization = optimization
         self.config_file = config_file
         self.debug = debug
+        self.program_invocation = program_invocation
 
     def get_worker_flags(self):
         """
@@ -440,8 +461,9 @@ class WorkerParams(object):
         Get argv for a particular worker command.
         """
         global_args, worker_args = self.get_worker_flags()
+        program_invocation = self.program_invocation or get_program_invocation()
         command_line = (
-            tuple(get_program_invocation())
+            tuple(program_invocation)
             + global_args
             + (command, )
             + worker_args
@@ -516,6 +538,9 @@ def find_executable(executable, path=None):
     A string listing directories separated by 'os.pathsep'; defaults to
     os.environ['PATH'].  Returns the complete filename or None if not found.
     """
+    if not executable:
+        return None
+
     _, ext = os.path.splitext(executable)
     if (sys.platform == 'win32') and (ext != '.exe'):
         executable = executable + '.exe'

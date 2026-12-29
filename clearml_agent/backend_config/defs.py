@@ -43,6 +43,20 @@ Environment-related config path override environment variable. If this is set, n
 
 ENV_CONFIG_VERBOSE = EnvEntry("CLEARML_AGENT_CONFIG_VERBOSE", default=False, converter=bool)
 
+CONFIG_FILE_ONLY_KEYS = ("agent.hide_docker_scripts", "agent.mask_task_output")
+"""
+Settings only the agent's configuration file sets, not an environment variable or a vault: the agent that runs a task
+in a container gets its environment from the task (its docker arguments, its owner's vault environment), and with
+the owner's token it loads the owner's vaults. A task must not be able to turn these off for itself.
+"""
+
+ADDITIVE_MASKING_KEYS = ("agent.hide_secrets_extra_patterns", "agent.hide_all_values")
+"""
+Masking settings the generic CLEARML_AGENT__... environment variables do not set, for the same reason. The
+configuration file sets them, and the vaults and the CLEARML_AGENT_HIDE_SECRETS_EXTRA_PATTERNS and
+CLEARML_AGENT_HIDE_ALL_VALUES environment variables can only add to them (Session.apply_secret_masking_config).
+"""
+
 
 class Environment(object):
     """ Supported environment names """

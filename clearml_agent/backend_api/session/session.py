@@ -1,4 +1,4 @@
-
+import logging
 import json as json_lib
 import os
 import sys
@@ -20,12 +20,14 @@ from .callresult import CallResult
 from .defs import (
     ENV_VERBOSE, ENV_HOST, ENV_ACCESS_KEY, ENV_SECRET_KEY, ENV_WEB_HOST, ENV_FILES_HOST, ENV_AUTH_TOKEN,
     ENV_NO_DEFAULT_SERVER, ENV_DISABLE_VAULT_SUPPORT, ENV_INITIAL_CONNECT_RETRY_OVERRIDE, ENV_API_DEFAULT_REQ_METHOD,
-    ENV_FORCE_MAX_API_VERSION)
+    ENV_FORCE_MAX_API_VERSION, ENV_URLLIB3_CONNECT_LEVEL
+)
 from .request import Request, BatchRequest
 from .token_manager import TokenManager
 from ..config import load
 from ..utils import get_http_session_with_retry, urllib_log_warning_setup
 from ...backend_config.environment import backward_compatibility_support
+from ...helper.dicts import get_dict_leaves
 from ...version import __version__
 
 sys_random = SystemRandom()
@@ -66,6 +68,8 @@ class Session(TokenManager):
     force_max_api_version = ENV_FORCE_MAX_API_VERSION.get()
     server_version = "1.0.0"
     user_id = None
+    # the configuration before load_vaults merged the user's vaults into it, None if it merged none
+    pre_vault_config = None
 
     # TODO: add requests.codes.gateway_timeout once we support async commits
     _retry_codes = [
@@ -103,19 +107,20 @@ class Session(TokenManager):
         client=None,
         config=None,
         http_retries_config=None,
+        custom_default_config_paths=None,
         **kwargs
     ):
         # add backward compatibility support for old environment variables
         backward_compatibility_support()
-
+        self._debug = kwargs.get('debug', False)
         if config is not None:
             self.config = config
         else:
-            self.config = load()
+            self.config = load(*(custom_default_config_paths or ()))
             if initialize_logging:
-                self.config.initialize_logging(debug=kwargs.get('debug', False))
+                self.config.initialize_logging(debug=self._debug)
 
-        super(Session, self).__init__(config=config, **kwargs)
+        super(Session, self).__init__(config=self.config, **kwargs)
 
         self._verbose = verbose if verbose is not None else ENV_VERBOSE.get()
         self._logger = logger
@@ -176,7 +181,9 @@ class Session(TokenManager):
             default_initial_connect_override=(False if kwargs.get("command") == "execute" else None)
         )
         # try to connect with the server
+        orig_urllib3_log_level = self._set_initial_urllib3_log_level()
         self.refresh_token()
+        logging.getLogger("urllib3").setLevel(orig_urllib3_log_level)
 
         # for resilience, from now on we won't allow propagating exceptions when sending requests
         self._propagate_exceptions_on_send = False
@@ -208,6 +215,29 @@ class Session(TokenManager):
             Session.max_api_version = Session.api_version = str(self.force_max_api_version)
 
         self.pre_vault_config = None
+
+    def _set_initial_urllib3_log_level(self):
+        log_level = logging.getLogger("urllib3").level
+        target_log_level = (ENV_URLLIB3_CONNECT_LEVEL.get() or "").strip()
+        if not target_log_level:
+            return log_level
+        if target_log_level.isdigit():
+            target_log_level = int(target_log_level)
+        else:
+            # translate name to int
+            target_log_level = logging.getLevelName(target_log_level)
+
+        try:
+            if not isinstance(target_log_level, int):
+                raise ValueError(str(target_log_level))
+            else:
+                if target_log_level < log_level:
+                    logging.getLogger("urllib3").setLevel(target_log_level)
+        except Exception as ex:
+            print("Failed setting initial urllib3 log level: {}".format(ex))
+
+        # return original log level
+        return log_level
 
     def _setup_session(self, http_retries_config, initial_session=False, default_initial_connect_override=None):
         # type: (dict, bool, Optional[bool]) -> (dict, requests.Session)
@@ -269,6 +299,8 @@ class Session(TokenManager):
                 if d:
                     r = ConfigFactory.parse_string(d)
                     if isinstance(r, (ConfigTree, dict)):
+                        if self._debug:
+                            print("vault keys loaded: {}".format(get_dict_leaves(r)))
                         return r
             except Exception as e:
                 print("Failed parsing vault {}: {}".format(vault.get("description", "<unknown>"), e))
@@ -281,13 +313,64 @@ class Session(TokenManager):
                 vaults = res.json().get("data", {}).get("vaults", [])
                 data = list(filter(None, map(parse, vaults)))
                 if data:
-                    self.pre_vault_config = self.config.copy()
+                    # the configuration without vaults, from the first load: a later one (the template resolver's
+                    # ${CLEARML_USER_VAULTS...}) would take the vaults the first merged in for the configuration's
+                    if self.pre_vault_config is None:
+                        self.pre_vault_config = self.config.copy()
                     self.config.set_overrides(*data)
                     return True
             elif res.status_code != 404:
                 raise Exception(res.json().get("meta", {}).get("result_msg", res.text))
         except Exception as ex:
             print("Failed getting vaults: {}".format(ex))
+
+    def load_monitoring_vault(self):
+        # () -> Optional[bool]
+        """Highest-priority admin overlay, fetched from the NEW backend
+        ``monitoring`` vault type and applied via ``set_priority_overrides`` so
+        it beats env + file - "if an admin decides we must monitor something, a
+        user can't override it."
+
+        Forward-compatible: a backend that does not yet support
+        ``types=monitoring`` must be a clean no-op. Unlike ``load_vaults`` (which
+        raises on a non-404 error), this swallows ALL non-ok statuses and
+        exceptions so it can never break worker init before the backend ships.
+        """
+        if not self.check_min_api_version("2.15") or self.feature_set == "basic":
+            return
+
+        if ENV_DISABLE_VAULT_SUPPORT.get():
+            return
+
+        def parse(vault):
+            # noinspection PyBroadException
+            try:
+                d = vault.get("data", None)
+                if d:
+                    r = ConfigFactory.parse_string(d)
+                    if isinstance(r, (ConfigTree, dict)):
+                        return r
+            except Exception as e:
+                print("Failed parsing monitoring vault {}: {}".format(
+                    vault.get("description", "<unknown>"), e))
+
+        # noinspection PyBroadException
+        try:
+            # Use params (not data/json) to match load_vaults: GET-with-body can
+            # be dropped by strict firewalls.
+            res = self.send_request(
+                "users", "get_vaults",
+                params="enabled=true&types=monitoring&types=monitoring")
+            if res.ok:
+                vaults = res.json().get("data", {}).get("vaults", [])
+                data = list(filter(None, map(parse, vaults)))
+                if data:
+                    self.config.set_priority_overrides(*data)
+                    return True
+            # Any non-ok status (404 unknown action, 400 invalid type enum, an
+            # older server, ...) is a forward-compat no-op: do NOT raise.
+        except Exception as ex:
+            print("Monitoring vault not applied (treated as no-op): {}".format(ex))
 
     def verify_feature_set(self, feature_set):
         if isinstance(feature_set, str):
@@ -665,6 +748,7 @@ class Session(TokenManager):
         Return True if Session.server_version is greater or equal >= to min_server_version
         """
         return version_tuple(cls.server_version) >= version_tuple(str(min_server_version))
+
     def _do_refresh_token(self, current_token, exp=None):
         """ TokenManager abstract method implementation.
             Here we ignore the old token and simply obtain a new token.

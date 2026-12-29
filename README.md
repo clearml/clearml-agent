@@ -17,9 +17,13 @@ MLOps/LLMOps scheduler & orchestration solution supporting Linux, macOS and Wind
 
 ---
 
-### ClearML-Agent
+### ⚡ [ClearML Agent Bootstrap](https://github.com/clearml/clearml-agent#clearml-agent-bootstrap)
 
-#### *Formerly known as Trains Agent*
+Boot agents up to 10x faster with rock-solid stability — git, git-lfs, agent, ssh and UV come precompiled for x86/arm in a single self-contained bootstrap, so there's nothing to install at runtime.
+
+---
+
+### ClearML-Agent
 
 * Run jobs (experiments) on any local or cloud based resource
 * Implement optimized resource utilization policies
@@ -40,7 +44,7 @@ It is a zero configuration fire-and-forget execution agent, providing a full ML/
 3. Create a [job](https://clear.ml/docs/latest/docs/apps/clearml_task) or
    add [ClearML](https://github.com/clearml/clearml) to your code with just 2 lines of code
 4. Change the [parameters](#using-the-clearml-agent) in the UI & schedule for [execution](#using-the-clearml-agent) (or
-   automate with an [AutoML pipeline](#automl-and-orchestration-pipelines-))
+   automate with a [pipeline](#orchestration-pipes))
 5. :chart_with_downwards_trend: :chart_with_upwards_trend: :eyes:  :beer:
 
 "All the Deep/Machine-Learning DevOps your research needs, and then some... Because ain't nobody got time for that"
@@ -277,6 +281,82 @@ appended. For example, to stop the first of the above shown same machine, single
 clearml-agent daemon --detached --gpus 0 --queue default --docker nvidia/cuda:11.0.3-cudnn8-runtime-ubuntu20.04 --stop
 ```
 
+### ClearML Agent Bootstrap
+
+> Bootstrap is supported when using ClearML Agent version `3.0.0` and up.
+
+The [`clearml-agent-bootstrap`](https://github.com/clearml/clearml-agent-bootstrap) package is a self-contained
+initialization system that runs inside any container launched by the ClearML Agent. It ships precompiled binaries for
+**Python**, **Git**, **ClearML Agent**, and essential utilities, so task containers do not need these tools
+pre-installed.
+
+When the agent launches a containerized task, the bootstrap script runs first: it detects the container's architecture
+and distribution, sets up a working Python environment, ensures Git is available, and then hands off to the ClearML
+Agent to execute the task.
+
+**Why use it**
+
+- **Faster cold starts** — precompiled binaries avoid slow package-manager installs at task launch time.
+- **Broader container compatibility** — tasks can run in minimal images (Alpine, slim, distroless-adjacent) that lack Python or Git.
+- **Consistent environments** — every task gets the same known-good toolchain regardless of the base image.
+- **Offline support** — all critical binaries are bundled, no internet access is required for the initial setup.
+
+Supports `x86_64` and `aarch64` architectures on any Linux distribution that provides `apt-get`, `dnf`, `yum`, or `apk`
+(Ubuntu, Debian, CentOS, RHEL, Fedora, Rocky Linux, Alpine, ...).
+
+#### Bare-metal / VM usage
+
+Install the agent (version 3.0.0 and up) and then install the bootstrap support:
+
+```bash
+pip install clearml-agent
+clearml-agent install-bootstrap
+```
+
+This downloads the latest `clearml-agent-bootstrap` distribution and installs it locally. From this point on, when the
+agent runs in docker mode, it will automatically unpack the bootstrap binaries, mount them into task containers, and
+make sure the bootstrap script runs on container startup. The `install-bootstrap` command does not require a ClearML
+server connection and can be run before `clearml-agent init`.
+
+Common flags:
+
+- `--check` — preview a dry-run of the command without making changes.
+- `--force` — force reinstall even if the same version is already installed.
+- `--version TAG` — install a specific release version (e.g., `v1.0.0`).
+- `--from-file PATH` — install from a local `.whl` file instead of downloading from the official GitHub Releases.
+
+#### Bootstrap and the uv package manager
+
+The bootstrap ships a precompiled `uv` binary, and the bootstrap script exports its full path inside the task container
+as `CLEARML_BOOTSTRAP_UV_EXEC` (usually `/tmp/.bootstrap.uv/uv`). When this variable is set, the agent runs every `uv`
+command with that binary instead of looking for `uv` inside the task's virtual environment. Set `CLEARML_BOOTSTRAP_UV_EXEC` yourself only if you want to point the agent at a `uv` binary of your own.
+
+The settings that control uv are independent of the bootstrap:
+
+| Setting | Environment variable | Meaning |
+|---|---|---|
+| `agent.package_manager.type: uv` | `CLEARML_AGENT_FORCE_UV=1` | Use uv as the package manager. |
+| `agent.package_manager.uv_replace_pip` | — | Use uv as a pip drop-in replacement, i.e. install the task's "installed packages" with uv instead of pip. The bootstrap turns this on implicitly, since a bootstrapped container may have no pip at all. |
+| — | `CLEARML_BOOTSTRAP_UV_EXEC` | Full path of the `uv` binary to use. Exported by the bootstrap script. |
+
+See `agent.bootstrap` in [`docs/clearml.conf`](docs/clearml.conf) for the remaining bootstrap options.
+
+#### Kubernetes (Enterprise Helm chart)
+
+> Bootstrap support for Kubernetes is available only in the ClearML Enterprise Agent Helm chart.
+
+Enable bootstrap in your `clearml-agent-values.override.yaml`:
+
+```yaml
+bootstrap:
+  enabled: true
+```
+
+#### More details
+
+See the [agent-bootstrap README](https://github.com/clearml/clearml-agent-bootstrap) and the
+[ClearML Agent Bootstrap docs](https://clear.ml/docs/latest/docs/clearml_agent/clearml_agent_bootstrap) for full details.
+
 ### How do I create an experiment on the ClearML Server? <a name="from-scratch"></a>
 
 * Integrate [ClearML](https://github.com/clearml/clearml) with your code
@@ -320,15 +400,15 @@ clearml-agent daemon --services-mode --detached --queue services --create-queue 
 
 **Note**: It is the user's responsibility to make sure the proper tasks are pushed into the specified queue.
 
-### AutoML and Orchestration Pipelines <a name="automl-pipes"></a>
+### Orchestration Pipelines <a name="orchestration-pipes"></a>
 
-The ClearML Agent can also be used to implement AutoML orchestration and Experiment Pipelines in conjunction with the
+The ClearML Agent can also be used to implement orchestration and Experiment Pipelines in conjunction with the
 ClearML package.
 
-Sample AutoML & Orchestration examples can be found in the
+Sample Orchestration examples can be found in the
 ClearML [example/automation](https://github.com/clearml/clearml/tree/master/examples/automation) folder.
 
-AutoML examples:
+Examples:
 
 - [Toy Keras training experiment](https://github.com/clearml/clearml/blob/master/examples/optimization/hyper-parameter-optimization/base_template_keras_simple.py)
     - In order to create an experiment-template in the system, this code must be executed once manually
