@@ -51,7 +51,7 @@ It is a zero configuration fire-and-forget execution agent, providing a full ML/
 
 **Try ClearML now** [Self Hosted](https://github.com/clearml/clearml-server)
 or [Free tier Hosting](https://app.clear.ml)
-<a href="https://app.clear.ml"><img src="https://github.com/clearml/clearml-agent/blob/master/docs/screenshots.gif?raw=true" width="100%"></a>
+<a href="https://app.clear.ml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/clearml/clearml-agent/master/docs/screenshots-dark.gif"><img src="https://raw.githubusercontent.com/clearml/clearml-agent/master/docs/screenshots.gif" width="100%" alt="Cloning, editing and enqueuing a task in the ClearML UI"></picture></a>
 
 ### Simple, Flexible Experiment Orchestration
 
